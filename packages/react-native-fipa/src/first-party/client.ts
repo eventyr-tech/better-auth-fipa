@@ -1168,7 +1168,12 @@ export function createFirstPartyClientCore(
       ensureCurrent(slot, version, input.signal);
       type Result =
         | { kind: "refresh-required" }
-        | { kind: "snapshot"; identity: NativeIdentity; token: string };
+        | {
+            kind: "snapshot";
+            identity: NativeIdentity;
+            token: string;
+            sessionEpoch: number;
+          };
       const result = await run<Result>(
         slot,
         async (tx) => {
@@ -1186,7 +1191,12 @@ export function createFirstPartyClientCore(
           return {
             identity,
             session,
-            result: { kind: "snapshot", identity, token: cached.token },
+            result: {
+              kind: "snapshot",
+              identity,
+              token: cached.token,
+              sessionEpoch: tx.sessionEpoch,
+            },
           };
         },
         input.signal,
@@ -1236,18 +1246,21 @@ export function createFirstPartyClientCore(
           return Promise.resolve();
         };
         try {
-          // Fence the response even when a transport ignores its abort signal.
-          const response = await Promise.race([
-            protectedRequest(
-              { checkpoint, signal: controller.signal },
-              result.identity,
-              result.token,
-              request,
-            ),
-            cancelled,
-          ]);
-          await checkpoint();
-          return response;
+          const response = protectedRequest(
+            { checkpoint, signal: controller.signal },
+            result.identity,
+            result.token,
+            request,
+          ).then(async (received) => {
+            await checkpoint();
+            // Another runtime can sign out without notifying this one. A
+            // vault read fences that response even during a new lease.
+            await coordinator.assertSessionCurrent(slot, result.sessionEpoch);
+            await checkpoint();
+            return received;
+          });
+          // Keep local cancellation prompt even if the bridge stops responding.
+          return await Promise.race([response, cancelled]);
         } catch (error) {
           throw error instanceof FirstPartyClientError
             ? error

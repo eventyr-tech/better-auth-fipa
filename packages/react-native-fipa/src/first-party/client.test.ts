@@ -2590,6 +2590,66 @@ describe("FiPA client against real Better Auth endpoints", () => {
     expect(f.storage.record.sessionJSON).toBeNull();
   });
 
+  it.each([false, true])(
+    "fences a protected response after logout from an isolated runtime (signed in again: %s)",
+    async (signInAgain) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      let notifyWritten!: () => void;
+      const written = new Promise<void>((resolve) => {
+        notifyWritten = resolve;
+      });
+      let allowResponse!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        allowResponse = resolve;
+      });
+      f.ports.send = async (request) => {
+        const response = await send(request);
+        if (request.url.endsWith("/sdk-resource")) {
+          notifyWritten();
+          await blocked;
+        }
+        return response;
+      };
+
+      vi.resetModules();
+      const runtime = await import("./client.ts");
+      const otherClient = runtime.createFirstPartyClientCore(f.config, f.ports);
+      const response = f.client
+        .fetch("slot", f.config.issuer + "/sdk-resource", { method: "POST" })
+        .catch((error: unknown) => error);
+      await written;
+      try {
+        expect(f.resource.calls).toBe(1);
+        await expect(otherClient.logout("slot")).resolves.toMatchObject({
+          kind: "signed-out",
+        });
+        expect(f.storage.record.sessionJSON).toBeNull();
+        if (signInAgain) {
+          const step = await otherClient.start("slot");
+          if (step.kind !== "interaction-required")
+            throw new Error("expected password interaction");
+          await expect(
+            otherClient.respond("slot", {
+              flowId: step.flowId,
+              stepId: step.step.id,
+              response: {
+                kind: "password",
+                email: f.testUser.email,
+                password: f.testUser.password,
+              },
+            }),
+          ).resolves.toMatchObject({ kind: "authenticated" });
+        }
+      } finally {
+        allowResponse();
+      }
+      await expect(response).resolves.toMatchObject({ code: "cancelled" });
+      expect(f.resource.calls).toBe(1);
+    },
+  );
+
   it("uses the iOS adapter for registration, admission, login and retained-key refresh", async () => {
     const f = await fixture({ ios: true });
     await expect(
