@@ -45,10 +45,10 @@ and refresh per account slot in a shared storage namespace. Aborting a queued
 request releases its caller immediately. Regular resource requests release their
 read-only vault lease before signing and sending, so slow responses do not block
 other requests. Refresh owns its lease until token rotation is committed.
-Cancellation and logout fence late responses from the affected account. A
-resource response checks the durable session epoch without acquiring a lease.
-Sign-out advances the epoch across runtimes, and token rotation keeps the
-current epoch.
+Protected resource requests check the durable session epoch before each
+dispatch, including a nonce retry, and before returning the response. The checks
+do not acquire a lease. Sign-out advances the epoch across runtimes, and token
+rotation keeps the current epoch.
 
 ## Native authentication flow
 

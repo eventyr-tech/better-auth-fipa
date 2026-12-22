@@ -392,6 +392,7 @@ async function fixture(
       },
     },
     send: async (request) => {
+      if (request.beforeDispatch) await request.beforeDispatch();
       requests.push(request);
       controls.beforeSend?.(request.url);
       const response = await auth.handler(
@@ -1070,6 +1071,73 @@ describe("FiPA client against real Better Auth endpoints", () => {
       expect(
         f.requests.filter((request) => isNonceStage(request, stage)),
       ).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    "stops a protected write when another runtime signs out during proof creation (nonce retry: %s)",
+    async (retry) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const url = f.config.issuer + "/sdk-resource";
+      let started!: () => void;
+      const signing = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let finishSigning!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        finishSigning = resolve;
+      });
+      const proof = f.ports.keys.proof;
+      f.ports.keys.proof = async (identity, request) => {
+        if (request.url === url && (request.nonce !== undefined) === retry) {
+          started();
+          await blocked;
+        }
+        return proof(identity, request);
+      };
+      const send = f.ports.send;
+      let challenged = false;
+      f.ports.send = async (request) => {
+        if (request.url === url && retry && !challenged) {
+          await request.beforeDispatch?.();
+          challenged = true;
+          return nonceResponse(url, true);
+        }
+        return send(request);
+      };
+      const dispatches = () =>
+        Number(challenged) +
+        f.requests.filter((request) => request.url === url).length;
+
+      vi.resetModules();
+      const runtime = await import("./client.ts");
+      const other = runtime.createFirstPartyClientCore(f.config, {
+        ...f.ports,
+        send: () =>
+          Promise.reject(new Error("revocation endpoint unavailable")),
+      });
+      const pending = f.client
+        .fetch("slot", url, {
+          method: "POST",
+          body: "one-effect",
+        })
+        .catch((error: unknown) => error);
+      await signing;
+      try {
+        expect(dispatches()).toBe(retry ? 1 : 0);
+        expect(f.resource.effects).toBe(0);
+        await expect(other.logout("slot")).resolves.toMatchObject({
+          kind: "signed-out",
+          remote: "unconfirmed",
+        });
+        expect(f.storage.record.sessionJSON).toBeNull();
+      } finally {
+        finishSigning();
+      }
+      await expect(pending).resolves.toMatchObject({ code: "cancelled" });
+      expect(dispatches()).toBe(retry ? 1 : 0);
+      expect(f.resource.effects).toBe(0);
     },
   );
 

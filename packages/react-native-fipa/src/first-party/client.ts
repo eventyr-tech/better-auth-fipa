@@ -193,7 +193,8 @@ export interface FirstPartyClientPorts {
     ): Promise<string>;
   };
   /** Must reject redirects before forwarding credentials, omit cookies/cache, bound response bytes,
-   * verify TLS, and honor abort. React Native global fetch is NOT assumed to meet this contract. */
+   * verify TLS, and honor abort. Run beforeDispatch after async preparation, immediately before
+   * starting the native request. React Native global fetch is NOT assumed to meet this contract. */
   send(
     this: void,
     request: {
@@ -203,6 +204,7 @@ export interface FirstPartyClientPorts {
       body: string | null;
       signal: AbortSignal;
       maximumResponseBytes: number;
+      beforeDispatch?: () => Promise<void>;
     },
   ): Promise<{
     url: string;
@@ -526,8 +528,12 @@ export function createFirstPartyClientCore(
   async function signedRequest(
     tx: Pick<SlotTransaction, "checkpoint" | "signal">,
     identity: NativeIdentity,
-    request: Omit<Parameters<FirstPartyClientPorts["send"]>[0], "signal">,
+    request: Omit<
+      Parameters<FirstPartyClientPorts["send"]>[0],
+      "signal" | "beforeDispatch"
+    >,
     accessToken?: string,
+    beforeDispatch?: () => Promise<void>,
   ) {
     // Request-local state prevents nonce reuse across issuers/resources/accounts.
     let nonce: string | undefined;
@@ -545,6 +551,7 @@ export function createFirstPartyClientCore(
         ...request,
         signal: tx.signal,
         headers: { ...request.headers, DPoP: proof },
+        ...(beforeDispatch ? { beforeDispatch } : {}),
       });
       validateResponse(response, request.url, request.maximumResponseBytes);
       nonce = rejectedDpopNonce(response, accessToken !== undefined);
@@ -1008,6 +1015,7 @@ export function createFirstPartyClientCore(
     identity: NativeIdentity,
     token: string,
     request: ReturnType<typeof resourceRequest>,
+    beforeDispatch?: () => Promise<void>,
   ): Promise<ResourceResponse> {
     const response = await signedRequest(
       tx,
@@ -1020,6 +1028,7 @@ export function createFirstPartyClientCore(
         },
       },
       token,
+      beforeDispatch,
     );
     return { ...response, headers: response.headers ?? {} };
   }
@@ -1245,18 +1254,22 @@ export function createFirstPartyClientCore(
           ensureCurrent(slot, version, controller.signal);
           return Promise.resolve();
         };
+        const checkSession = async () => {
+          await checkpoint();
+          // Another runtime can sign out without notifying this one. The vault
+          // check works even while another operation holds a lease.
+          await coordinator.assertSessionCurrent(slot, result.sessionEpoch);
+          await checkpoint();
+        };
         try {
           const response = protectedRequest(
             { checkpoint, signal: controller.signal },
             result.identity,
             result.token,
             request,
+            checkSession,
           ).then(async (received) => {
-            await checkpoint();
-            // Another runtime can sign out without notifying this one. A
-            // vault read fences that response even during a new lease.
-            await coordinator.assertSessionCurrent(slot, result.sessionEpoch);
-            await checkpoint();
+            await checkSession();
             return received;
           });
           // Keep local cancellation prompt even if the bridge stops responding.

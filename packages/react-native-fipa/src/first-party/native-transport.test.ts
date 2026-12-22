@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { FirstPartyClientError } from "./errors.ts";
 import { createNativeProtocolTransport } from "./native-transport.ts";
 
 function fixture() {
@@ -99,6 +100,19 @@ describe("native protocol transport", () => {
     await expect(f.transport.send(f.request)).rejects.toMatchObject({
       code: "cancelled",
     });
+    expect(f.native.send).not.toHaveBeenCalled();
+  });
+  it("checks the session after request ID allocation and before native dispatch", async () => {
+    const f = fixture();
+    const beforeDispatch = vi.fn(() => {
+      expect(f.native.randomToken).toHaveBeenCalledOnce();
+      return Promise.reject(new FirstPartyClientError("cancelled"));
+    });
+    const request = { ...f.request, beforeDispatch };
+    await expect(f.transport.send(request)).rejects.toMatchObject({
+      code: "cancelled",
+    });
+    expect(beforeDispatch).toHaveBeenCalledOnce();
     expect(f.native.send).not.toHaveBeenCalled();
   });
   it("finishes cancellation even if the bridge has stopped responding", async () => {
