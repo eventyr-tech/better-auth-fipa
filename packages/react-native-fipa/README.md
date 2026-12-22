@@ -125,8 +125,9 @@ for the complete UI handling.
 Enable `retryableRefresh: true` after deploying an issuer that supports it. The
 SDK persists the refresh attempt before sending it, so a temporary token
 endpoint failure leaves a session eligible for retry after backoff or app
-relaunch. The issuer checks the existing grant and device proof before returning
-a committed result.
+relaunch. Disabling the setting stops creation of new attempts while existing
+attempts can still recover. The issuer checks the existing grant and device
+proof before returning a committed result.
 
 ## Android configuration
 

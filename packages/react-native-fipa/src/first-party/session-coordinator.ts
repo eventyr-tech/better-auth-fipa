@@ -27,8 +27,8 @@ export interface SlotTransaction {
   saveIdentity(identity: Record<string, unknown>): Promise<void>;
   /** Persist sign-out before remote revocation without releasing the slot. */
   clearSession(): Promise<void>;
-  /** Only for application requests that cannot rotate session capabilities. */
-  readOnly(): void;
+  /** Mark an unchanged record. Release without rewriting vault metadata when requested. */
+  readOnly(completion?: "release"): void;
 }
 interface SlotCommit<T> {
   identity: RecordValue;
@@ -103,6 +103,7 @@ export function createSessionCoordinator(
       let timer: ReturnType<typeof setTimeout> | undefined;
       let stopped = false;
       let readOnly = false;
+      let releaseUnchanged = false;
       let journaled = false;
       let failure: FirstPartyClientError | undefined;
       let committedGeneration: number | undefined;
@@ -247,11 +248,12 @@ export function createSessionCoordinator(
                 checkpoint,
                 saveIdentity,
                 clearSession,
-                readOnly: () => {
+                readOnly: (completion) => {
                   ensureActive();
                   if (journaled)
                     throw new FirstPartyClientError("invalid_state");
                   readOnly = true;
+                  releaseUnchanged = completion === "release";
                 },
               });
             })
@@ -286,22 +288,35 @@ export function createSessionCoordinator(
             !sameRecord(sessionJSON, encode(session)))
         )
           throw new FirstPartyClientError("invalid_state");
-        commitAttemptGeneration = snapshot.generation + 1;
-        const committed = await call(() =>
-          native.commit(
-            namespace,
-            slot,
-            snapshot!.leaseId,
-            snapshot!.generation,
-            identityJSON,
-            sessionJSON,
-            encode(update.recoverySession ?? null),
-            update.hasInteraction === true,
-          ),
-        );
-        committedGeneration = snapshot.generation + 1;
-        if (committed !== snapshot.generation + 1)
-          throw new FirstPartyClientError("vault_corrupt");
+        const nextGeneration = snapshot.generation + 1;
+        if (releaseUnchanged) {
+          await call(() =>
+            native.release(
+              namespace,
+              slot,
+              snapshot!.leaseId,
+              snapshot!.generation,
+            ),
+          );
+          committedGeneration = nextGeneration;
+        } else {
+          commitAttemptGeneration = nextGeneration;
+          const committed = await call(() =>
+            native.commit(
+              namespace,
+              slot,
+              snapshot!.leaseId,
+              snapshot!.generation,
+              identityJSON,
+              sessionJSON,
+              encode(update.recoverySession ?? null),
+              update.hasInteraction === true,
+            ),
+          );
+          committedGeneration = nextGeneration;
+          if (committed !== nextGeneration)
+            throw new FirstPartyClientError("vault_corrupt");
+        }
         // Cancellation concurrent with a successful commit must not expose the
         // result. The invalidation below fences that newly committed generation.
         if (controller.signal.aborted) {
@@ -323,7 +338,7 @@ export function createSessionCoordinator(
         if (snapshot) {
           try {
             if (committedGeneration !== undefined && readOnly) {
-              // This commit changed no capabilities. Cancellation must not turn
+              // This completed lease changed no capabilities. Cancellation must not turn
               // an ordinary resource request into account logout.
               cleanup = "complete";
             } else if (committedGeneration !== undefined) {

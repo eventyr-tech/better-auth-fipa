@@ -223,7 +223,7 @@ export interface FirstPartyClientConfiguration {
   accessibility?: "when-unlocked" | "after-first-unlock";
   /** Development only: allow HTTP on localhost, valid .localhost names and loopback literals. Defaults to false. */
   allowInsecureLoopback?: boolean;
-  /** Enable after deploying an issuer that supports recoverable refresh attempts. */
+  /** Allow new recoverable attempts after deploying a supporting issuer. */
   retryableRefresh?: boolean;
   browser?: { redirectUri: string };
 }
@@ -844,19 +844,21 @@ export function createFirstPartyClientCore(
   }
 
   async function prepareRefresh(slot: string, signal?: AbortSignal) {
-    if (!config.retryableRefresh) return undefined;
     return run<string | undefined>(
       slot,
       async (tx) => {
         const { identity, session } = read(tx);
         const active = activeSession(session);
+        // Rollback stops new attempts. An existing attempt may already have
+        // rotated its grant and must be recovered with its original ID.
         if (
+          !config.retryableRefresh ||
           !identity ||
           !session ||
           !active?.refreshToken ||
           active.refreshAttempt
         ) {
-          tx.readOnly();
+          tx.readOnly("release");
           return { identity, session, result: active?.refreshAttempt?.id };
         }
         const { id } = await ports.crypto.transaction();

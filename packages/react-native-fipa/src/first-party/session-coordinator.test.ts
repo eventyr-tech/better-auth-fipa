@@ -151,6 +151,33 @@ describe("native session coordination", () => {
     ).resolves.toBe("ok");
   });
 
+  it("can release an unchanged record without rewriting its recovery state", async () => {
+    const { coordinator, native } = fixture();
+    const controller = new AbortController();
+    native.release.mockImplementation(() => {
+      controller.abort();
+      return Promise.resolve();
+    });
+    await expect(
+      coordinator.run(
+        "slot",
+        (tx) => {
+          tx.readOnly("release");
+          return Promise.resolve({
+            identity: tx.identity,
+            session: tx.session,
+            result: "unchanged",
+          });
+        },
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ code: "cancelled", cleanup: "complete" });
+    expect(native.release).toHaveBeenCalledOnce();
+    expect(native.commit).not.toHaveBeenCalled();
+    expect(native.abandon).not.toHaveBeenCalled();
+    expect(native.discard).not.toHaveBeenCalled();
+  });
+
   it("keeps a read-only session when cancellation races its completed commit", async () => {
     const { native, coordinator } = fixture();
     const controller = new AbortController();

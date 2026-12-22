@@ -848,6 +848,55 @@ describe("FiPA client against real Better Auth endpoints", () => {
     },
   );
 
+  it.each(["restore", "fetch"] as const)(
+    "recovers a committed refresh through %s after disabling new attempts",
+    async (operation) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const attempts: (string | null)[] = [];
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        attempts.push(
+          new URLSearchParams(request.body ?? "").get("refresh_attempt"),
+        );
+        const response = await send(request);
+        if (attempts.length === 1) {
+          expect(response.status).toBe(200);
+          return { url: request.url, status: 503, body: "" };
+        }
+        return response;
+      };
+      await expect(f.client.restore("slot")).rejects.toMatchObject({
+        httpStatus: 503,
+      });
+      expect(attempts[0]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+      const rolledBack = createFirstPartyClientCore(
+        { ...f.config, retryableRefresh: false },
+        f.ports,
+      );
+      if (operation === "restore") {
+        await expect(rolledBack.restore("slot")).resolves.toMatchObject({
+          kind: "authenticated",
+        });
+      } else {
+        await expect(
+          rolledBack.fetch("slot", f.config.issuer + "/sdk-resource"),
+        ).resolves.toMatchObject({ status: 200 });
+      }
+      expect(attempts).toEqual([attempts[0], attempts[0]]);
+      expect(JSON.parse(f.storage.record.sessionJSON!)).not.toHaveProperty(
+        "refreshAttempt",
+      );
+
+      await expect(rolledBack.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts).toEqual([attempts[0], attempts[0], null]);
+    },
+  );
+
   it("honors Retry-After on the next protected request without losing the session", async () => {
     const f = await fixture({ retryableRefresh: true });
     await f.respond(await f.client.start("slot"));
