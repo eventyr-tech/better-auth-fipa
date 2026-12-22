@@ -36,6 +36,12 @@ server-side error carries a non-enumerable `resourceVerificationFailure` with a
 bounded profile, stage and reason for host diagnostics. Hosts can correlate this
 with their request ID without recording tokens, proofs or provider exceptions.
 
+Native clients in the same JavaScript runtime coordinate credential preparation
+and refresh for a shared storage namespace. Regular resource requests release
+their read-only vault lease before signing and sending, so slow responses do not
+block other requests. Refresh owns its lease until token rotation is committed.
+Cancellation and logout fence late responses from the affected account.
+
 ## Native authentication flow
 
 1. The SDK prepares an account slot and native signing keys.

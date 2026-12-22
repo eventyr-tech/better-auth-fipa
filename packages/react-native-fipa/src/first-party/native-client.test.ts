@@ -1,5 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { createMemorySessionVault } from "../test-fixtures/session-vault.ts";
+import type { Spec as NativeTransport } from "../NativeFirstPartyTransport.ts";
+import {
+  createMemorySessionVault,
+  createMemorySessionVaultCollection,
+} from "../test-fixtures/session-vault.ts";
+import { firstPartyStorageNamespace } from "./client.ts";
+import { commonIdentitySchema } from "./identity.ts";
+import { createNativeLifecycle } from "./native-lifecycle.ts";
 import type { SessionVaultNative } from "./session-coordinator.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +18,121 @@ const config = {
   scopes: ["offline_access"],
   resources: [],
 };
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+it("shares a refresh across clients without holding the vault during resource HTTP", async () => {
+  const randomToken = () =>
+    Promise.resolve(randomBytes(32).toString("base64url"));
+  const nativeConfig = {
+    ...config,
+    provider: "app-attest",
+    storageNamespace: await randomToken(),
+  };
+  const namespace = firstPartyStorageNamespace(nativeConfig);
+  const vault = createMemorySessionVaultCollection();
+  const refreshing = deferred();
+  const allowRefresh = deferred();
+  const loadingResource = deferred();
+  const allowResource = deferred();
+  const account = { subject: "test-user", credentialId: "test-credential" };
+  const send = vi.fn(async (_requestId: string, url: string) => {
+    let payload: unknown = { ok: true };
+    if (url.endsWith("/oauth2/token")) {
+      refreshing.resolve();
+      await allowRefresh.promise;
+      payload = {
+        token_type: "DPoP",
+        access_token: "test-access",
+        expires_in: 3600,
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        refresh_token: "test-rotated-refresh",
+        scope: "offline_access",
+        first_party_account: {
+          sub: account.subject,
+          credential_id: account.credentialId,
+        },
+      };
+    } else if (url.endsWith("/slow-resource")) {
+      loadingResource.resolve();
+      await allowResource.promise;
+    }
+    return {
+      url,
+      status: 200,
+      headersJSON: "{}",
+      body: JSON.stringify(payload),
+    };
+  });
+  const transport = {
+    randomToken,
+    send,
+    cancel: async () => {},
+  } as unknown as NativeTransport;
+  const compose = () =>
+    createNativeLifecycle(
+      nativeConfig,
+      { transport, vault: vault.native },
+      () => ({
+        identitySchema: commonIdentitySchema,
+        prepare: () => Promise.reject(new Error("expected a saved credential")),
+        assertAvailable: async () => {},
+        remove: async () => {},
+        proof: () => Promise.resolve("test-proof"),
+        admission: () =>
+          Promise.reject(new Error("expected an existing sign-in")),
+      }),
+    ).client;
+  const firstClient = compose();
+  const { slotId } = await firstClient.accounts.create();
+  const record = vault.record(namespace, slotId).record;
+  record.identityJSON = JSON.stringify({
+    version: 1,
+    dpopAlias: slotId,
+    dpopJkt: await randomToken(),
+    providerKeyId: "test-key",
+    providerScope: slotId,
+    account,
+  });
+  record.sessionJSON = JSON.stringify({
+    version: 1,
+    phase: "active",
+    authSession: "test-session",
+    refreshToken: "test-refresh",
+    scopes: ["offline_access"],
+    account,
+  });
+  record.recoverySessionJSON = record.sessionJSON;
+
+  const slow = firstClient.fetch(
+    slotId,
+    "https://issuer.example/slow-resource",
+  );
+  await refreshing.promise;
+  const fast = compose().fetch(slotId, "https://issuer.example/fast-resource");
+  const settled = Promise.allSettled([fast, slow]);
+  try {
+    expect(record.preserveSession).toBe(false);
+    allowRefresh.resolve();
+    await loadingResource.promise;
+    await expect(fast).resolves.toMatchObject({ status: 200 });
+    expect(record.lease).toBeNull();
+    expect(
+      send.mock.calls.filter(([, url]) => url.endsWith("/oauth2/token")),
+    ).toHaveLength(1);
+  } finally {
+    allowRefresh.resolve();
+    allowResource.resolve();
+    await settled;
+  }
+  await expect(slow).resolves.toMatchObject({ status: 200 });
+});
 async function load(
   platform: string,
   absent?: string,

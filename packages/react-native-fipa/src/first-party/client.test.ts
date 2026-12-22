@@ -2037,7 +2037,14 @@ describe("FiPA client against real Better Auth endpoints", () => {
         expect(f.storage.record.sessionJSON).not.toBe(before);
       return send(request);
     };
-    const restarted = createFirstPartyClientCore(f.config, f.ports);
+    // A new client in this module shares the access cache. A fresh module
+    // isolates the second runtime's memory while sharing the same native vault.
+    vi.resetModules();
+    const otherRuntime = await import("./client.ts");
+    const restarted = otherRuntime.createFirstPartyClientCore(
+      f.config,
+      f.ports,
+    );
     await expect(
       restarted.fetch("slot", `${f.config.issuer}/sdk-resource`, {
         method: "POST",
@@ -2054,13 +2061,29 @@ describe("FiPA client against real Better Auth endpoints", () => {
   it("does not execute an application operation when rotated-token storage fails", async () => {
     const f = await fixture();
     await f.respond(await f.client.start("slot"));
-    f.storage.faults.rejectTokenCommit = true;
-    const restarted = createFirstPartyClientCore(f.config, f.ports);
+    const send = f.ports.send;
+    const rotatedTokenIssued = vi.fn();
+    f.ports.send = async (request) => {
+      const response = await send(request);
+      if (isNonceStage(request, "refresh") && response.status === 200) {
+        rotatedTokenIssued();
+        // Fail the rotated-token write, after the successful initial snapshot.
+        f.storage.faults.rejectTokenCommit = true;
+      }
+      return response;
+    };
+    vi.resetModules();
+    const otherRuntime = await import("./client.ts");
+    const restarted = otherRuntime.createFirstPartyClientCore(
+      f.config,
+      f.ports,
+    );
     await expect(
       restarted.fetch("slot", `${f.config.issuer}/sdk-resource`, {
         method: "POST",
       }),
     ).rejects.toMatchObject({ code: "vault_storage_failed" });
+    expect(rotatedTokenIssued).toHaveBeenCalledOnce();
     expect(f.resource.calls).toBe(0);
     expect(f.storage.record.sessionJSON).toBeNull();
   });
@@ -2257,7 +2280,9 @@ describe("FiPA client against real Better Auth endpoints", () => {
     const waiting = new Promise<void>((resolve) => {
       started = resolve;
     });
-    f.ports.send = () => {
+    f.ports.send = (request) => {
+      if (request.url.endsWith("/first-party/logout"))
+        return Promise.reject(new FirstPartyClientError("request_failed"));
       started();
       return new Promise((resolve) => {
         complete = resolve;

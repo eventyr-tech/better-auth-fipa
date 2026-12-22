@@ -243,6 +243,23 @@ export interface AccountSlot {
   keysRemoved: boolean;
 }
 
+type CachedResourceAccess = {
+  token: string;
+  expiresAt: number;
+  refreshToken: string | null;
+  authSession: string;
+};
+
+// No access token is persisted or shared across runtimes.
+const resourceRuntimes = new Map<string, Map<string, CachedResourceAccess>>();
+const resourceCancellationStates = new Map<
+  string,
+  {
+    epochs: Map<string, object>;
+    pending: Map<string, Set<AbortController>>;
+  }
+>();
+
 /** Internal FiPA state machine. Keys/transport/default native entry and catalog are separate gates. */
 export function createFirstPartyClientCore(
   config: FirstPartyClientConfiguration,
@@ -411,16 +428,26 @@ export function createFirstPartyClientCore(
   }
   // Access tokens are never serialized to the vault. Match the persisted refresh
   // capability before reuse so another runtime's rotation invalidates this cache.
-  const access = new Map<
-    string,
-    {
-      token: string;
-      expiresAt: number;
-      refreshToken: string | null;
-      authSession: string;
-    }
-  >();
-  const cancellations = new Map<string, object>();
+  const storageNamespace = firstPartyStorageNamespace(config);
+  const cacheKey = JSON.stringify([storageNamespace, scopes, resources]);
+  const access =
+    resourceRuntimes.get(cacheKey) ?? new Map<string, CachedResourceAccess>();
+  resourceRuntimes.set(cacheKey, access);
+  // Termination fences the account even if a second client requests a
+  // different set of scopes or resources with the same saved credential.
+  const resourceCancellation = resourceCancellationStates.get(
+    storageNamespace,
+  ) ?? {
+    epochs: new Map<string, object>(),
+    pending: new Map<string, Set<AbortController>>(),
+  };
+  resourceCancellationStates.set(storageNamespace, resourceCancellation);
+  const { epochs: cancellations, pending: pendingResources } =
+    resourceCancellation;
+  function cancelResourceRequests(slot: string) {
+    cancellations.set(slot, {});
+    for (const request of pendingResources.get(slot) ?? []) request.abort();
+  }
   const browsers = new Map<string, AbortController>();
   const ensureCurrent = (
     slot: string,
@@ -859,7 +886,7 @@ export function createFirstPartyClientCore(
     signal?: AbortSignal,
   ): Promise<TerminationResult> {
     browsers.get(slot)?.abort();
-    cancellations.set(slot, {});
+    cancelResourceRequests(slot);
     const cached = access.get(slot);
     access.delete(slot);
     const unconfirmed: TerminationResult = {
@@ -973,6 +1000,116 @@ export function createFirstPartyClientCore(
       throw error;
     }
   }
+  /** Bounded text transport. The consumer owns application-level retries. */
+  async function prepareFetch(
+    slot: string,
+    url: string,
+    input: ResourceRequest = {},
+  ): Promise<() => Promise<ResourceResponse>> {
+    // Validate before taking a lease so bad application input cannot sign out a valid account.
+    const request = resourceRequest(url, input);
+    const version = cancellations.get(slot);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ensureCurrent(slot, version, input.signal);
+      type Result =
+        | { kind: "refresh-required" }
+        | { kind: "snapshot"; identity: NativeIdentity; token: string };
+      const result = await run<Result>(
+        slot,
+        async (tx) => {
+          // Only read a consistent credential snapshot here. This lease
+          // releases before resource signing or network I/O begins.
+          tx.readOnly();
+          const { identity, session } = await requireIdentity(tx);
+          const active = activeSession(session);
+          if (!active || !session)
+            throw new FirstPartyClientError("reauthentication_required");
+          const cached = cachedAccess(slot, active);
+          if (!cached) {
+            return { identity, session, result: { kind: "refresh-required" } };
+          }
+          return {
+            identity,
+            session,
+            result: { kind: "snapshot", identity, token: cached.token },
+          };
+        },
+        input.signal,
+        true,
+      );
+      ensureCurrent(slot, version, input.signal);
+      if (result.kind === "refresh-required") {
+        const outcome = await run<Awaited<ReturnType<typeof refresh>>>(
+          slot,
+          async (tx) => {
+            const { identity, session } = await requireIdentity(tx);
+            const active = activeSession(session);
+            if (!session || !active)
+              throw new FirstPartyClientError("reauthentication_required");
+            const next = await refresh(tx, identity, active);
+            return {
+              identity,
+              session: replaceActive(session, next.session),
+              result: next,
+            };
+          },
+          input.signal,
+        );
+        ensureCurrent(slot, version, input.signal);
+        access.set(slot, outcome.token);
+        continue;
+      }
+      // The durable read/refresh has committed and released its lease. Signing
+      // and HTTP use an immutable snapshot and cannot write credentials back.
+      return async () => {
+        ensureCurrent(slot, version, input.signal);
+        const controller = new AbortController();
+        const pending =
+          pendingResources.get(slot) ?? new Set<AbortController>();
+        pending.add(controller);
+        pendingResources.set(slot, pending);
+        const abort = () => controller.abort();
+        input.signal?.addEventListener("abort", abort, { once: true });
+        let rejectCancellation!: () => void;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+          rejectCancellation = () =>
+            reject(new FirstPartyClientError("cancelled"));
+          controller.signal.addEventListener("abort", rejectCancellation, {
+            once: true,
+          });
+        });
+        const checkpoint = () => {
+          ensureCurrent(slot, version, controller.signal);
+          return Promise.resolve();
+        };
+        try {
+          // Fence the response even when a transport ignores its abort signal.
+          const response = await Promise.race([
+            protectedRequest(
+              { checkpoint, signal: controller.signal },
+              result.identity,
+              result.token,
+              request,
+            ),
+            cancelled,
+          ]);
+          await checkpoint();
+          return response;
+        } catch (error) {
+          throw error instanceof FirstPartyClientError
+            ? error
+            : new FirstPartyClientError("request_failed");
+        } finally {
+          controller.signal.removeEventListener("abort", rejectCancellation);
+          input.signal?.removeEventListener("abort", abort);
+          pending.delete(controller);
+          if (pending.size === 0) pendingResources.delete(slot);
+        }
+      };
+    }
+    throw new FirstPartyClientError("vault_busy");
+  }
+
   return {
     readIdentity(slot: string): Promise<NativeIdentity | null> {
       return run(
@@ -1057,7 +1194,7 @@ export function createFirstPartyClientCore(
      * its keys, and cannot transfer authority to the catalog's replacement. */
     async beginRecovery(slot: string, allowEmptyImport = false): Promise<void> {
       browsers.get(slot)?.abort();
-      cancellations.set(slot, {});
+      cancelResourceRequests(slot);
       access.delete(slot);
       await coordinator.invalidate(slot);
       await run(slot, (tx) => {
@@ -1390,84 +1527,18 @@ export function createFirstPartyClientCore(
       ensureCurrent(slot, version, signal);
       return outcome ? finish(slot, outcome) : state(slot, null);
     },
-    /** Bounded text transport. The consumer owns application-level retries. */
+    prepareFetch,
     async fetch(
       slot: string,
       url: string,
       input: ResourceRequest = {},
     ): Promise<ResourceResponse> {
-      // Validate before taking a lease so bad application input cannot sign out a valid account.
-      const request = resourceRequest(url, input);
-      const version = cancellations.get(slot);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        ensureCurrent(slot, version, input.signal);
-        type Result =
-          | { kind: "refreshed"; token: NonNullable<Outcome["token"]> }
-          | { kind: "response"; response: ResourceResponse }
-          | { kind: "error"; error: FirstPartyClientError };
-        const result = await run<Result>(
-          slot,
-          async (tx) => {
-            const { identity, session } = await requireIdentity(tx);
-            const active = activeSession(session);
-            if (!active || !session)
-              throw new FirstPartyClientError("reauthentication_required");
-            const cached = cachedAccess(slot, active);
-            if (!cached) {
-              const next = await refresh(tx, identity, active);
-              return {
-                identity,
-                session: replaceActive(session, next.session),
-                result: { kind: "refreshed", token: next.token },
-              };
-            }
-            try {
-              tx.readOnly();
-              const response = await protectedRequest(
-                tx,
-                identity,
-                cached.token,
-                request,
-              );
-              return {
-                identity,
-                session,
-                result: { kind: "response", response },
-              };
-            } catch (error) {
-              // A failed business request does not make an already committed refresh
-              // uncertain. Persist the unchanged session, then surface a safe error.
-              return {
-                identity,
-                session,
-                result: {
-                  kind: "error",
-                  error:
-                    error instanceof FirstPartyClientError
-                      ? error
-                      : new FirstPartyClientError("request_failed"),
-                },
-              };
-            }
-          },
-          input.signal,
-        );
-        ensureCurrent(slot, version, input.signal);
-        if (result.kind === "refreshed") {
-          // Commit rotation before any application side effect. A second runtime
-          // may rotate again; recheck its durable session before using this cache.
-          access.set(slot, result.token);
-          continue;
-        }
-        if (result.kind === "error") throw result.error;
-        return result.response;
-      }
-      throw new FirstPartyClientError("vault_busy");
+      return (await prepareFetch(slot, url, input))();
     },
     /** Cancel an interaction, preserving independently committed access. */
     async cancel(slot: string): Promise<ClientState> {
       browsers.get(slot)?.abort();
-      cancellations.set(slot, {});
+      cancelResourceRequests(slot);
       access.delete(slot);
       const cancelled = await coordinator.cancelInteraction(slot);
       const prior = pendingSchema.safeParse(cancelled.session);
