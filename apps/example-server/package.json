@@ -11,9 +11,9 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@better-auth/oauth-provider": "1.7.5",
+    "@better-auth/oauth-provider": "1.7.7",
     "@eventyr-tech/better-auth-fipa": "workspace:*",
-    "better-auth": "1.7.5",
+    "better-auth": "1.7.7",
     "google-auth-library": "11.1.0",
     "jose": "6.2.3"
   },
