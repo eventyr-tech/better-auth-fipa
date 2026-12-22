@@ -185,12 +185,7 @@ async function fixture(
     },
   });
   const oauth = oauthProvider(oauthOptions);
-  const oauthPlugin: BetterAuthPlugin = {
-    ...oauth,
-    endpoints: oauth.endpoints as unknown as NonNullable<
-      BetterAuthPlugin["endpoints"]
-    >,
-  };
+  const oauthPlugin: BetterAuthPlugin = oauth;
   const emailAndPassword: { enabled: boolean } = { enabled: true };
   const secondary = new Map<string, { value: string; expiresAt: number }>();
   const { auth, testUser } = await getTestInstance(

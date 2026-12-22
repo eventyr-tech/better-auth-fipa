@@ -63,13 +63,7 @@ async function fixture(
     (ctx: GenericEndpointContext) => Promise<unknown>
   >();
   const oauth = oauthProvider(options);
-  const providerPlugin: BetterAuthPlugin = {
-    ...oauth,
-    // Upstream OpenAPI union is incompatible with exactOptionalPropertyTypes.
-    endpoints: oauth.endpoints as unknown as NonNullable<
-      BetterAuthPlugin["endpoints"]
-    >,
-  };
+  const providerPlugin: BetterAuthPlugin = oauth;
   const { auth, testUser } = await getTestInstance(
     {
       plugins: [

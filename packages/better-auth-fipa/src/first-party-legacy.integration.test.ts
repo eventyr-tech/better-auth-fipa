@@ -173,12 +173,7 @@ async function fixture(
       : {}),
   };
   const providerPlugin = oauthProvider(configuredOAuth);
-  const oauthPlugin: BetterAuthPlugin = {
-    ...providerPlugin,
-    endpoints: providerPlugin.endpoints as unknown as NonNullable<
-      BetterAuthPlugin["endpoints"]
-    >,
-  };
+  const oauthPlugin: BetterAuthPlugin = providerPlugin;
   const ops = new Map<
     string,
     (ctx: GenericEndpointContext) => Promise<unknown>

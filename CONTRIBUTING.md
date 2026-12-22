@@ -47,11 +47,11 @@ atomic transitions, schema behavior, or Better Auth adapter integration. The
 ordinary suite runs the same contract through Better Auth's default SQLite test
 instance on Node.js 22.5 and newer. The Kysely development dependency remains
 pinned to `0.28.17` as the adapter contract-test baseline. Better Auth, its core
-package, and the OAuth Provider are pinned to stable `1.7.7` in this workspace.
+package, and the OAuth Provider are pinned to stable `1.7.16` in this workspace.
 
 `pnpm test:drizzle` runs the same PostgreSQL contracts through Drizzle 0.45.2
 with explicit schema mapping, plural model names and real transactions. Each
-fixture generates its schema with the public `auth@1.7.7` CLI API and applies
+fixture generates its schema with the public `auth@1.7.16` CLI API and applies
 Drizzle-generated migrations in an isolated PostgreSQL schema. It also covers
 UInt32 storage, host pairing grants, legacy/native ownership races, claims,
 OTP/profile hooks, refresh, retirement and rollback.
@@ -67,13 +67,13 @@ TEST_DATABASE_URL=postgres://user:password@127.0.0.1:55438/better_auth pnpm test
 ```
 
 `test:consumer` builds and packs both packages, installs them outside the
-workspace with Better Auth 1.7.7, React 19.2.3, React Native 0.86.0 and
+workspace with Better Auth 1.7.16, React 19.2.3, React Native 0.86.0 and
 react-native-dpop 1.0.0, checks public exports and declarations, then runs the
 Drizzle contracts against the server tarball's compiled code. Its printed
 temporary directory retains the exact tarballs and harness for diagnosis. Native
 compilation remains covered by the separate iOS/Android consumer jobs.
 
-Better Auth 1.7.7 incorporates the guarded update fix from
+Better Auth 1.7.16 incorporates the guarded update fix from
 [upstream PR #11331](https://github.com/better-auth/better-auth/pull/11331). The
 same PostgreSQL concurrency contracts run against the workspace and isolated
 consumer to verify that update guards are rechecked after a lock wait.

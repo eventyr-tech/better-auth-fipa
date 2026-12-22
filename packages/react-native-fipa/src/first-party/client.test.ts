@@ -185,12 +185,7 @@ async function fixture(
             },
           },
         }),
-        {
-          ...oauth,
-          endpoints: oauth.endpoints as unknown as NonNullable<
-            BetterAuthPlugin["endpoints"]
-          >,
-        },
+        oauth,
         createNativeFirstPartyPlugin(nativeOptions),
         {
           id: "sdk-resource-fixture",
@@ -265,7 +260,7 @@ async function fixture(
   };
   if (!options.ios) {
     const registration = z.object({ challengeToken: z.string() }).parse(
-      await auth.api.createDeviceAttestationChallenge!({
+      await auth.api.createDeviceAttestationChallenge({
         body: {
           provider: provider.id,
           applicationId: app,
@@ -275,7 +270,7 @@ async function fixture(
         },
       }),
     );
-    await auth.api.verifyDeviceAttestation!({
+    await auth.api.verifyDeviceAttestation({
       body: {
         challengeToken: registration.challengeToken,
         keyId: providerKey,
@@ -1411,7 +1406,7 @@ describe("FiPA client against real Better Auth endpoints", () => {
       };
       if (imported) {
         const registration = z.object({ challengeToken: z.string() }).parse(
-          await f.auth.api.createDeviceAttestationChallenge!({
+          await f.auth.api.createDeviceAttestationChallenge({
             body: {
               provider: "app-attest",
               applicationId: f.config.applicationId,
@@ -1421,7 +1416,7 @@ describe("FiPA client against real Better Auth endpoints", () => {
             },
           }),
         );
-        await f.auth.api.verifyDeviceAttestation!({
+        await f.auth.api.verifyDeviceAttestation({
           body: {
             challengeToken: registration.challengeToken,
             keyId: identity.providerKeyId,
@@ -3160,7 +3155,7 @@ it("production deployment denies initial development token issuance even after s
 it("a server without the development provider rejects development registration", async () => {
   const f = await fixture({ ios: true });
   await expect(
-    f.auth.api.createDeviceAttestationChallenge!({
+    f.auth.api.createDeviceAttestationChallenge({
       body: {
         provider: "development",
         applicationId: f.config.applicationId,

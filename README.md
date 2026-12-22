@@ -22,7 +22,7 @@ the existing protocol.
 
 The
 [Drizzle/PostgreSQL baseline](packages/better-auth-fipa/README.md#drizzlepostgresql-compatibility)
-uses Better Auth 1.7.7 or later within the 1.7 series.
+uses Better Auth 1.7.16 or later within the 1.7 series.
 
 | Workspace                                                   | Purpose                                                                                                     |
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |

@@ -83,15 +83,7 @@ for (const database of ["sqlite", "postgres"] as const) {
 
     it("commits token rows and association together and rolls both back on failure", async () => {
       const oauth = oauthProvider(options);
-      // 1.7.5's generated OpenAPI union includes optional undefined properties
-      // incompatible with exactOptionalPropertyTypes. Only erase endpoint
-      // metadata inference here, not our probe's endpoint or response types.
-      const oauthPlugin: BetterAuthPlugin = {
-        ...oauth,
-        endpoints: oauth.endpoints as unknown as NonNullable<
-          BetterAuthPlugin["endpoints"]
-        >,
-      };
+      const oauthPlugin: BetterAuthPlugin = oauth;
       const verifier = "v".repeat(43);
       const challenge = createHash("sha256")
         .update(verifier)

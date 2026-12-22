@@ -110,7 +110,7 @@ assurance to a Better Auth flow.
 ## Requirements
 
 - Node.js 22.13 or newer for the runtime;
-- Better Auth `>=1.7.7 <1.8.0` (stable releases);
+- Better Auth `>=1.7.16 <1.8.0` (stable releases);
 - `@better-auth/oauth-provider` when OAuth enforcement is used;
 - a database adapter that implements Better Auth 1.7 atomic verification-value
   consumption and guarded increments.
@@ -223,7 +223,7 @@ Better Auth's plugin schema contract. Generate your application schema after
 adding the plugin:
 
 ```sh
-npx auth@1.7.7 generate
+npx auth@1.7.16 generate
 ```
 
 Review and apply the generated migration using the workflow for your adapter.
@@ -404,8 +404,8 @@ consumer. Other adapters remain unverified until they pass the same contracts.
 
 ### Drizzle/PostgreSQL compatibility
 
-The tested Drizzle baseline is Better Auth **1.7.7**, its bundled Drizzle
-adapter, and Drizzle ORM **0.45.2**. Better Auth 1.7.7 includes the
+The tested Drizzle baseline is Better Auth **1.7.16**, its bundled Drizzle
+adapter, and Drizzle ORM **0.45.2**. Better Auth 1.7.16 includes the
 [upstream guarded update fix](https://github.com/better-auth/better-auth/pull/11331).
 If you installed the earlier compatibility patch, remove its pnpm configuration
 and patch file when upgrading, then regenerate the lockfile and run the
