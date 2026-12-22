@@ -177,23 +177,31 @@ export function createNativeLifecycle(
         forget: (slot: string) => catalog.forget(slot),
         recover: (slot: string) => catalog.recover(slot),
       },
-      start: invalidateQueued(core.start.bind(core)),
+      start: async (slot: string, signal?: AbortSignal) => {
+        const ensureNotAborted = () => {
+          if (signal?.aborted) throw new FirstPartyClientError("cancelled");
+        };
+        ensureNotAborted();
+        await requireSlot(slot, ensureNotAborted);
+        ensureNotAborted();
+        requests.epochs.set(slot, {});
+        return core.start(slot, signal);
+      },
       respond: checked(core.respond.bind(core)),
       openBrowser: checked(core.openBrowser.bind(core)),
       restore: ordered(
         core.restore.bind(core),
         (signal?: AbortSignal) => signal,
       ),
+      // Queue epochs only supersede preparation. The core owns response
+      // cancellation for sign-out, independently of starting a sign-in.
       fetch: async (...args: Parameters<typeof core.fetch>) => {
         const [slot] = args;
         const epoch = requests.epochs.get(slot);
         const send = await prepareResource(...args);
         if (epoch !== requests.epochs.get(slot))
           throw new FirstPartyClientError("cancelled");
-        const response = await send();
-        if (epoch !== requests.epochs.get(slot))
-          throw new FirstPartyClientError("cancelled");
-        return response;
+        return send();
       },
       cancel: invalidateQueued(core.cancel.bind(core)),
       logout: invalidateQueued(core.logout.bind(core)),

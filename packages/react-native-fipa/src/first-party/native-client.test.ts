@@ -151,6 +151,60 @@ it("shares a refresh across clients without holding the vault during resource HT
   await expect(slow).resolves.toMatchObject({ status: 200 });
 });
 
+it.each([false, true])(
+  "returns a committed protected write after sign-in is attempted (pre-aborted: %s)",
+  async (aborted) => {
+    const writeCommitted = deferred();
+    const allowResponse = deferred();
+    const send = vi.fn<NativeTransport["send"]>(async (_requestId, url) => {
+      if (!url.endsWith("/oauth2/token")) {
+        writeCommitted.resolve();
+        await allowResponse.promise;
+        return {
+          url,
+          status: 201,
+          headersJSON: "{}",
+          body: '{"written":true}',
+        };
+      }
+      return {
+        url,
+        status: 200,
+        headersJSON: "{}",
+        body: JSON.stringify(issuedTokens("account")),
+      };
+    });
+    const { client, compose, addAccount } = await nativeSessions(send);
+    const { slotId } = await addAccount("account");
+    await client.restore(slotId);
+
+    const written = client.fetch(slotId, "https://issuer.example/write", {
+      method: "POST",
+      body: '{"value":1}',
+    });
+    const result = written.catch((error: unknown) => error);
+    await writeCommitted.promise;
+    const controller = new AbortController();
+    if (aborted) controller.abort();
+    try {
+      await expect(
+        compose().start(slotId, controller.signal),
+      ).rejects.toMatchObject({
+        code: aborted ? "cancelled" : "operation_failed",
+      });
+    } finally {
+      allowResponse.resolve();
+    }
+    await expect(result).resolves.toMatchObject({
+      status: 201,
+      body: '{"written":true}',
+    });
+    expect(
+      send.mock.calls.filter(([, url]) => url.endsWith("/write")),
+    ).toHaveLength(1);
+  },
+);
+
 it("lets another account proceed and aborts queued work during a slow refresh", async () => {
   const refreshing = deferred();
   const allowRefresh = deferred();
