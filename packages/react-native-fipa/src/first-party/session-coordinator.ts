@@ -319,6 +319,7 @@ export function createSessionCoordinator(
               ));
         controller.abort();
         let cleanup: "complete" | "not-owned" | "uncertain" = "not-owned";
+        let keychainFailure = safe.keychainFailure;
         if (snapshot) {
           try {
             if (committedGeneration !== undefined && readOnly) {
@@ -353,6 +354,9 @@ export function createSessionCoordinator(
               cleanup = "complete";
             }
           } catch (cleanupError) {
+            if (cleanupError instanceof FirstPartyClientError) {
+              keychainFailure ??= cleanupError.keychainFailure;
+            }
             cleanup =
               cleanupError instanceof FirstPartyClientError &&
               cleanupError.code === "vault_lost_lease"
@@ -370,13 +374,18 @@ export function createSessionCoordinator(
                 ))
                   ? "complete"
                   : "not-owned";
-              } catch {
+              } catch (discardError) {
+                if (discardError instanceof FirstPartyClientError) {
+                  keychainFailure ??= discardError.keychainFailure;
+                }
                 cleanup = "uncertain";
               }
             }
           }
         }
-        throw new FirstPartyClientError(safe.code, cleanup);
+        throw new FirstPartyClientError(safe.code, cleanup, undefined, {
+          keychainFailure,
+        });
       } finally {
         settled();
         if (timer !== undefined) clearTimeout(timer);

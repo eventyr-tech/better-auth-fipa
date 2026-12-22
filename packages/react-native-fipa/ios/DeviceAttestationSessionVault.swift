@@ -65,6 +65,8 @@ class DeviceAttestationSessionVault: NSObject {
       do {
         guard let vault = Self.vault else { throw SessionVaultError.unavailable }
         resolve(try operation(vault))
+      } catch let error as SessionVaultKeychainError {
+        reject(error.vaultError.rawValue, "Unable to complete secure session storage operation.", error.bridgeError)
       } catch let error as SessionVaultError {
         reject(error.rawValue, "Unable to complete secure session storage operation.", nil)
       } catch {

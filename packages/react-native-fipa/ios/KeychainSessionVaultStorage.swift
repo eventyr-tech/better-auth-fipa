@@ -2,6 +2,26 @@ import Foundation
 import LocalAuthentication
 import Security
 
+struct SessionVaultKeychainError: Error {
+  enum Operation: String { case read, update, add }
+
+  let operation: Operation
+  let status: OSStatus
+
+  var vaultError: SessionVaultError {
+    switch status {
+    case errSecInteractionNotAllowed, errSecAuthFailed: return .locked
+    case errSecNotAvailable: return .unavailable
+    default: return .storage
+    }
+  }
+
+  var bridgeError: NSError {
+    NSError(domain: "DeviceAttestation.SessionVault.Keychain", code: Int(status),
+            userInfo: ["keychainOperation": operation.rawValue, "keychainStatus": Int(status)])
+  }
+}
+
 /// One complete record per slot: identity, session secrets, generation and lease
 /// share one Keychain write. No synchronizable or shared-access-group option.
 final class KeychainSessionVaultStorage: SessionVaultStorage {
@@ -18,7 +38,7 @@ final class KeychainSessionVaultStorage: SessionVaultStorage {
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
     if status == errSecItemNotFound { return nil }
-    try check(status)
+    try check(status, operation: .read)
     guard let data = item as? Data else { throw SessionVaultError.corrupt }
     return data
   }
@@ -33,8 +53,10 @@ final class KeychainSessionVaultStorage: SessionVaultStorage {
     ]
     let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
     if status == errSecItemNotFound {
-      try check(SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil))
-    } else { try check(status) }
+      try check(SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil), operation: .add)
+    } else {
+      try check(status, operation: .update)
+    }
   }
 
   private func base(_ account: String) -> [String: Any] {
@@ -44,12 +66,7 @@ final class KeychainSessionVaultStorage: SessionVaultStorage {
      kSecAttrSynchronizable as String: false,
      kSecUseDataProtectionKeychain as String: true]
   }
-  private func check(_ status: OSStatus) throws {
-    switch status {
-    case errSecSuccess: return
-    case errSecInteractionNotAllowed, errSecAuthFailed: throw SessionVaultError.locked
-    case errSecNotAvailable: throw SessionVaultError.unavailable
-    default: throw SessionVaultError.storage
-    }
+  private func check(_ status: OSStatus, operation: SessionVaultKeychainError.Operation) throws {
+    guard status == errSecSuccess else { throw SessionVaultKeychainError(operation: operation, status: status) }
   }
 }

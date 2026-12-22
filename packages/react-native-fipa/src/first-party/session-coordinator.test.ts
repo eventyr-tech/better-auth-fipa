@@ -610,6 +610,83 @@ describe("native session coordination", () => {
     },
   );
 
+  it.each(["read", "update", "add"])(
+    "retains only safe iOS Keychain failure details for %s",
+    async (operation) => {
+      const { native, coordinator, update } = fixture();
+      const error = {
+        code: "vault_unavailable",
+        domain: "DeviceAttestation.SessionVault.Keychain",
+        message: "private message",
+        userInfo: {
+          keychainOperation: operation,
+          keychainStatus: -25291,
+          account: "private",
+        },
+      };
+      if (operation === "read") native.acquire.mockRejectedValueOnce(error);
+      else native.commit.mockRejectedValueOnce(error);
+
+      const failure = await coordinator
+        .run("slot", () => Promise.resolve(update))
+        .catch((reason: unknown) => reason);
+
+      expect(failure).toMatchObject({
+        code: "vault_unavailable",
+        keychainFailure: { operation, status: -25291 },
+      });
+      expect(JSON.stringify(failure)).not.toContain("private");
+    },
+  );
+
+  it("reports a Keychain failure during cleanup while preserving the initiating failure", async () => {
+    const { native, coordinator } = fixture();
+    native.abandon.mockRejectedValueOnce({
+      code: "vault_locked",
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      userInfo: { keychainOperation: "update", keychainStatus: -25308 },
+    });
+    const failure = new FirstPartyClientError("request_failed");
+
+    await expect(
+      coordinator.run("slot", () => Promise.reject(failure)),
+    ).rejects.toMatchObject({
+      code: "request_failed",
+      cleanup: "uncertain",
+      keychainFailure: { operation: "update", status: -25308 },
+    });
+  });
+
+  it.each([
+    { domain: "Unrelated", keychainOperation: "read", keychainStatus: -25291 },
+    {
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      keychainOperation: "unknown",
+      keychainStatus: -25291,
+    },
+    {
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      keychainOperation: "read",
+      keychainStatus: "-25291",
+    },
+  ])(
+    "drops malformed or unrelated native diagnostics",
+    async ({ domain, ...userInfo }) => {
+      const { native, coordinator, update } = fixture();
+      native.acquire.mockRejectedValueOnce({
+        code: "vault_unavailable",
+        domain,
+        userInfo,
+      });
+      await expect(
+        coordinator.run("slot", () => Promise.resolve(update)),
+      ).rejects.toMatchObject({
+        code: "vault_unavailable",
+        keychainFailure: undefined,
+      });
+    },
+  );
+
   it("invalidates only the requested local slot and does not claim a failed logout succeeded", async () => {
     const { native, coordinator, update } = fixture();
     const a = deferred<typeof update>();

@@ -405,6 +405,7 @@ export function createFirstPartyClientCore(
         safe.code,
         safe.cleanup,
         confirmed ? "confirmed" : "unconfirmed",
+        safe,
       );
     }
   }
