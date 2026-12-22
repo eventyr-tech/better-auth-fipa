@@ -58,9 +58,11 @@ function fixture() {
       return Promise.resolve({
         ...value,
         leaseId: value.lease,
+        sessionEpoch: 0,
         recoveryRequired: false,
       });
     },
+    isSessionCurrent: () => Promise.resolve(false),
     commit: (namespace, _slot, id, generation, identityJSON, sessionJSON) => {
       const value = owned(namespace, id, generation);
       if (faults.commit)

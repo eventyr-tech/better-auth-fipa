@@ -12,10 +12,17 @@ export interface Spec extends TurboModule {
   ): Promise<{
     leaseId: string;
     generation: number;
+    sessionEpoch: number;
     identityJSON: string | null;
     sessionJSON: string | null;
     recoveryRequired: boolean;
   }>;
+  isSessionCurrent(
+    storageNamespace: string,
+    slotId: string,
+    accessibility: string,
+    sessionEpoch: number,
+  ): Promise<boolean>;
   commit(
     storageNamespace: string,
     slotId: string,

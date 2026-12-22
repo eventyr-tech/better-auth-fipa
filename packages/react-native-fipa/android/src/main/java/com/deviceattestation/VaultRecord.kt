@@ -18,6 +18,7 @@ internal data class VaultRecord(
     var hasInteraction: Boolean = false,
     var recoveryRequired: Boolean = false,
     var lease: VaultLease? = null,
+    var sessionEpoch: Long = 0,
 )
 
 internal object VaultCodec {
@@ -144,7 +145,7 @@ internal object VaultCodec {
                     .toString()
             val obj = objectJSON(text, MAX_RECORD_BYTES)
             if (
-                obj.keys !=
+                obj.keys - "sessionEpoch" !=
                     setOf(
                         "version",
                         "account",
@@ -172,8 +173,13 @@ internal object VaultCodec {
                     nullable(obj["rollbackSessionJSON"]),
                     boolean(obj["hasInteraction"]),
                     boolean(obj["recoveryRequired"]),
+                    sessionEpoch = obj["sessionEpoch"]?.let(::integer) ?: 0L,
                 )
-            if (record.generation !in 0..MAX_GENERATION || record.accessibility != "when-unlocked")
+            if (
+                record.generation !in 0..MAX_GENERATION ||
+                    record.sessionEpoch !in 0..MAX_GENERATION ||
+                    record.accessibility != "when-unlocked"
+            )
                 bad()
             if (obj["lease"] !== JsonNull) {
                 val lease = obj["lease"] as? JsonObject ?: bad()
@@ -199,6 +205,7 @@ internal object VaultCodec {
             put("account", record.account)
             put("accessibility", record.accessibility)
             put("generation", record.generation)
+            if (record.sessionEpoch != 0L) put("sessionEpoch", record.sessionEpoch)
             put("identityJSON", record.identityJSON?.let(::JsonPrimitive) ?: JsonNull)
             put("sessionJSON", record.sessionJSON?.let(::JsonPrimitive) ?: JsonNull)
             put("recoverySessionJSON", record.recoverySessionJSON?.let(::JsonPrimitive) ?: JsonNull)

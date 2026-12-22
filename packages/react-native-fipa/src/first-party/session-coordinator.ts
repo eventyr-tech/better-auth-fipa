@@ -5,6 +5,7 @@ import { FirstPartyClientError, vaultError } from "./errors.ts";
 export type SessionVaultNative = Pick<
   Spec,
   | "acquire"
+  | "isSessionCurrent"
   | "commit"
   | "renew"
   | "abandon"
@@ -19,6 +20,7 @@ type RecordValue = Record<string, unknown> | null;
 export interface SlotTransaction {
   readonly identity: RecordValue;
   readonly session: RecordValue;
+  readonly sessionEpoch: number;
   readonly recoveryRequired: boolean;
   readonly signal: AbortSignal;
   /** Recheck ownership before starting another external side effect. */
@@ -221,6 +223,8 @@ export function createSessionCoordinator(
           !/^[A-Za-z0-9_-]{43}$/.test(snapshot.leaseId) ||
           !Number.isSafeInteger(snapshot.generation) ||
           snapshot.generation < 0 ||
+          !Number.isSafeInteger(snapshot.sessionEpoch) ||
+          snapshot.sessionEpoch < 0 ||
           typeof snapshot.recoveryRequired !== "boolean"
         )
           throw new FirstPartyClientError("vault_corrupt");
@@ -243,6 +247,7 @@ export function createSessionCoordinator(
               return operation({
                 identity,
                 session,
+                sessionEpoch: snapshot!.sessionEpoch,
                 recoveryRequired: snapshot!.recoveryRequired,
                 signal: controller.signal,
                 checkpoint,
@@ -413,6 +418,15 @@ export function createSessionCoordinator(
         if (!controllers.size && active.get(slot) === controllers)
           active.delete(slot);
       }
+    },
+    async assertSessionCurrent(
+      slot: string,
+      sessionEpoch: number,
+    ): Promise<void> {
+      const current = await call(() =>
+        native.isSessionCurrent(namespace, slot, accessibility, sessionEpoch),
+      );
+      if (current !== true) throw new FirstPartyClientError("cancelled");
     },
     async invalidate(slot: string): Promise<void> {
       // Abort in-process work promptly even if storage is locked. The rejected

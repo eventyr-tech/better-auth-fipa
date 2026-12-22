@@ -39,10 +39,22 @@ internal class DeviceAttestationSessionVault(context: ReactApplicationContext) :
             Arguments.createMap().apply {
                 putString("leaseId", snapshot.leaseId)
                 putDouble("generation", snapshot.generation.toDouble())
+                putDouble("sessionEpoch", snapshot.sessionEpoch.toDouble())
                 putString("identityJSON", snapshot.identityJSON)
                 putString("sessionJSON", snapshot.sessionJSON)
                 putBoolean("recoveryRequired", snapshot.recoveryRequired)
             }
+        }
+
+    override fun isSessionCurrent(
+        storageNamespace: String,
+        slotId: String,
+        accessibility: String,
+        sessionEpoch: Double,
+        promise: Promise,
+    ) =
+        operations.execute(promise) {
+            vault.isSessionCurrent(storageNamespace, slotId, accessibility, sessionEpoch)
         }
 
     override fun commit(

@@ -18,12 +18,14 @@ function fixture() {
   const snapshot = {
     leaseId: "a".repeat(43),
     generation: 5,
+    sessionEpoch: 0,
     identityJSON: JSON.stringify({ keyAlias: "retained-key" }),
     sessionJSON: JSON.stringify({ refreshToken: "old-secret" }),
     recoveryRequired: false,
   };
   const native = {
     acquire: vi.fn().mockResolvedValue(snapshot),
+    isSessionCurrent: vi.fn().mockResolvedValue(true),
     commit: vi.fn().mockResolvedValue(6),
     renew: vi.fn().mockResolvedValue(undefined),
     abandon: vi.fn().mockResolvedValue(6),
@@ -135,6 +137,7 @@ describe("native session coordination", () => {
     native.acquire.mockResolvedValue({
       leaseId: "a".repeat(43),
       generation: 5,
+      sessionEpoch: 0,
       identityJSON: null,
       sessionJSON: '{"nested":{"b":2,"a":1},"values":[1,2]}',
       recoveryRequired: false,
