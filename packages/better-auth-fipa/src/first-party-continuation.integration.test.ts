@@ -2090,6 +2090,70 @@ for (const database of ["sqlite", "postgres"] as const)
       expect((await f.access(recovered.body.access_token)).status).toBe(200);
     });
 
+    it.each([
+      { expired: false, matches: true },
+      { expired: true, matches: true },
+      { expired: true, matches: false },
+    ])(
+      "checks refresh receipt expiry and attempt binding ($expired, $matches)",
+      async ({ expired, matches }) => {
+        const f = await fixture(database);
+        const tokens = await f.redeem(
+          (await f.step((await f.start()).body)).body.authorization_code!,
+        );
+        const request = {
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token!,
+          refresh_attempt: randomBytes(32).toString("base64url"),
+        };
+        const issued = await f.tokenRequest(request);
+        expect(issued.response.status).toBe(200);
+        const expiry = issued.body.expires_at * 1000;
+        const records = await f.context.adapter.findMany<{
+          identifier: string;
+          expiresAt: Date;
+        }>({ model: "verification" });
+        const receipt = records.find(({ identifier }) =>
+          identifier.startsWith("fipa-refresh-receipt:"),
+        );
+        expect(receipt?.expiresAt.getTime()).toBeGreaterThan(expiry);
+
+        const clock = vi
+          .spyOn(Date, "now")
+          .mockReturnValue(expiry + (expired ? 0 : -1));
+        try {
+          const recovered = await f.tokenRequest({
+            ...request,
+            refresh_attempt: matches
+              ? request.refresh_attempt
+              : randomBytes(32).toString("base64url"),
+          });
+          if (expired) {
+            expect(recovered.response.status).toBe(400);
+            expect(recovered.body).toMatchObject({
+              error: "invalid_grant",
+              fipa_refresh_recovery: 1,
+            });
+          } else {
+            expect(recovered.response.status).toBe(200);
+            expect(recovered.body).toMatchObject({
+              access_token: issued.body.access_token,
+              refresh_token: issued.body.refresh_token,
+              expires_at: issued.body.expires_at,
+              expires_in: 1,
+            });
+          }
+        } finally {
+          clock.mockRestore();
+        }
+        const successor = await f.tokenRequest({
+          grant_type: "refresh_token",
+          refresh_token: issued.body.refresh_token!,
+        });
+        expect(successor.response.status).toBe(matches ? 200 : 400);
+      },
+    );
+
     it("serializes concurrent refresh and commits reuse revocation", async () => {
       const f = await fixture(database);
       const tokens = await f.redeem(

@@ -407,8 +407,12 @@ async function refreshNativeTokens(
           request.refresh_attempt,
           requestBinding,
         );
-        if (receipt) {
-          const successor = await findRefreshIndex(tx, receipt.refresh_token);
+        if (receipt.kind === "expired") return null;
+        if (receipt.kind === "current") {
+          const successor = await findRefreshIndex(
+            tx,
+            receipt.response.refresh_token,
+          );
           if (
             successor?.familyId !== family.id ||
             successor.status !== "active" ||
@@ -416,7 +420,7 @@ async function refreshNativeTokens(
           )
             return null;
           await requireCurrentProviderRefresh(tx, family, successor);
-          return receipt;
+          return receipt.response;
         }
       }
       await revokeNativeFamily(tx, family.id);
@@ -485,9 +489,9 @@ async function refreshNativeTokens(
           }),
           createdAt: now,
           updatedAt: now,
-          expiresAt: new Date(
-            Math.min(current.expiresAt.getTime(), response.expires_at * 1000),
-          ),
+          // Remember the binding until the original grant expires so a late
+          // matching retry is distinguishable from reuse of a different attempt.
+          expiresAt: current.expiresAt,
         },
       });
     }
@@ -530,12 +534,19 @@ async function requireCurrentProviderRefresh(
   return token;
 }
 
+type RefreshReceipt =
+  | { kind: "unmatched" | "expired" }
+  | {
+      kind: "current";
+      response: OAuthTokenResponse & { refresh_token: string };
+    };
+
 async function readRefreshReceipt(
   ctx: GenericEndpointContext,
   refresh: RefreshIndex,
   attempt: string,
   requestBinding: string,
-): Promise<(OAuthTokenResponse & { refresh_token: string }) | null> {
+): Promise<RefreshReceipt> {
   const record = await ctx.context.adapter.findOne<{
     value: string;
     expiresAt: Date;
@@ -545,7 +556,7 @@ async function readRefreshReceipt(
       { field: "identifier", value: refreshReceiptIdentifier(refresh.id) },
     ],
   });
-  if (!record || record.expiresAt <= new Date()) return null;
+  if (!record) return { kind: "unmatched" };
   const decoded = await symmetricDecrypt({
     key: ctx.context.secretConfig,
     data: record.value,
@@ -556,13 +567,22 @@ async function readRefreshReceipt(
     receipt.attempt !== attempt ||
     receipt.requestBinding !== requestBinding
   )
-    return null;
-  const remaining = receipt.response.expires_at - Math.ceil(Date.now() / 1000);
-  if (remaining < 1) return null;
+    return { kind: "unmatched" };
+  const now = Date.now();
+  const remaining = receipt.response.expires_at * 1000 - now;
+  if (remaining <= 0 || record.expiresAt.getTime() <= now)
+    return { kind: "expired" };
   return {
-    ...receipt.response,
-    id_token: receipt.response.id_token,
-    expires_in: Math.min(receipt.response.expires_in, remaining),
+    kind: "current",
+    response: {
+      ...receipt.response,
+      id_token: receipt.response.id_token,
+      // Keep the relative lifetime positive until the absolute deadline.
+      expires_in: Math.min(
+        receipt.response.expires_in,
+        Math.ceil(remaining / 1000),
+      ),
+    },
   };
 }
 
