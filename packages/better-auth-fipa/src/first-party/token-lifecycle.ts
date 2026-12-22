@@ -16,6 +16,7 @@ import {
   type OAuthTokenResponse,
 } from "@better-auth/oauth-provider";
 import { APIError, createAuthMiddleware, isAPIError } from "better-auth/api";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { requireUsableCredential } from "../credential-store.js";
@@ -166,6 +167,24 @@ const refreshRequest = z.strictObject({
   refresh_token: z.string().min(1).max(16384),
   scope: z.string().max(2048).optional(),
   resource: z.union([z.string(), z.array(z.string())]).optional(),
+  refresh_attempt: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+});
+const refreshReceiptSchema = z.strictObject({
+  refreshId: z.string(),
+  attempt: z.string(),
+  requestBinding: z.string(),
+  response: z.looseObject({
+    access_token: z.string(),
+    expires_in: z.number(),
+    expires_at: z.number(),
+    token_type: z.literal("DPoP"),
+    refresh_token: z.string(),
+    scope: z.string(),
+    id_token: z.string().optional(),
+  }),
 });
 const legacyCodeRequest = codeRequest.extend({
   redirect_uri: z.string().min(1).max(2048),
@@ -223,6 +242,7 @@ export function createNativeTokenHook(
       if (!native) return;
       ctx.setHeader("Cache-Control", "no-store");
       ctx.setHeader("Pragma", "no-cache");
+      let recoverableRefresh = false;
       try {
         if (typeof body?.code === "string" && body.code.startsWith("fpl1_")) {
           const request = legacyCodeRequest.safeParse(body);
@@ -311,6 +331,7 @@ export function createNativeTokenHook(
           );
         const refresh = refreshRequest.safeParse(ctx.body);
         if (!refresh.success) throw invalidGrant();
+        recoverableRefresh = refresh.data.refresh_attempt !== undefined;
         const result = await refreshNativeTokens(
           ctx,
           options,
@@ -323,6 +344,17 @@ export function createNativeTokenHook(
       } catch (error) {
         if (isDpopProofError(error))
           throw new APIError("BAD_REQUEST", { error: error.code });
+        if (
+          recoverableRefresh &&
+          isAPIError(error) &&
+          error.body?.error === "invalid_grant"
+        ) {
+          // Older servers reject the extension parameter before checking the grant.
+          throw new APIError("BAD_REQUEST", {
+            error: "invalid_grant",
+            fipa_refresh_recovery: 1,
+          });
+        }
         if (isAPIError(error)) throw error;
         throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
       }
@@ -336,6 +368,10 @@ async function refreshNativeTokens(
   request: z.infer<typeof refreshRequest>,
   legacyPolicies: readonly LegacyClientPolicy[],
 ): Promise<OAuthTokenResponse | null> {
+  const requestBinding = JSON.stringify([
+    request.scope ?? null,
+    request.resource ?? null,
+  ]);
   const index = await ctx.context.adapter.findOne<RefreshIndex>({
     model: "firstPartyRefresh",
     where: [
@@ -364,23 +400,33 @@ async function refreshNativeTokens(
     });
     if (!current || current.expiresAt <= new Date()) throw invalidGrant();
     if (current.status === "used") {
+      if (request.refresh_attempt !== undefined) {
+        const receipt = await readRefreshReceipt(
+          tx,
+          current,
+          request.refresh_attempt,
+          requestBinding,
+        );
+        if (receipt) {
+          const successor = await findRefreshIndex(tx, receipt.refresh_token);
+          if (
+            successor?.familyId !== family.id ||
+            successor.status !== "active" ||
+            successor.expiresAt <= new Date()
+          )
+            return null;
+          await requireCurrentProviderRefresh(tx, family, successor);
+          return receipt;
+        }
+      }
       await revokeNativeFamily(tx, family.id);
       return null;
     }
-    const providerToken = await tx.context.adapter.findOne<RefreshRow>({
-      model: "oauthRefreshToken",
-      where: [{ field: "id", value: current.providerTokenId }],
-    });
-    if (
-      !providerToken ||
-      providerToken.revoked ||
-      providerToken.expiresAt <= new Date() ||
-      providerToken.referenceId !== family.id ||
-      providerToken.clientId !== family.clientId ||
-      providerToken.userId !== family.userId ||
-      getConfirmationJkt(providerToken.confirmation) !== family.dpopJkt
-    )
-      throw invalidGrant();
+    const providerToken = await requireCurrentProviderRefresh(
+      tx,
+      family,
+      current,
+    );
     const scopes =
       request.scope === undefined
         ? providerToken.scopes
@@ -409,7 +455,7 @@ async function refreshNativeTokens(
       set: { status: "used" },
     });
     if (!consumed) throw invalidGrant();
-    return issue(
+    const response = await issue(
       tx,
       options,
       family,
@@ -420,7 +466,104 @@ async function refreshNativeTokens(
       undefined,
       legacyPolicies,
     );
+    if (request.refresh_attempt !== undefined && response.refresh_token) {
+      // Commit the encrypted response in the same database transaction as the
+      // rotation, independently of any verification cache.
+      const now = new Date();
+      await tx.context.adapter.create({
+        model: "verification",
+        data: {
+          identifier: refreshReceiptIdentifier(current.id),
+          value: await symmetricEncrypt({
+            key: tx.context.secretConfig,
+            data: JSON.stringify({
+              refreshId: current.id,
+              attempt: request.refresh_attempt,
+              requestBinding,
+              response,
+            }),
+          }),
+          createdAt: now,
+          updatedAt: now,
+          expiresAt: new Date(
+            Math.min(current.expiresAt.getTime(), response.expires_at * 1000),
+          ),
+        },
+      });
+    }
+    return response;
   });
+}
+
+function refreshReceiptIdentifier(refreshId: string) {
+  return `fipa-refresh-receipt:${refreshId}`;
+}
+
+function findRefreshIndex(ctx: GenericEndpointContext, refreshToken: string) {
+  return ctx.context.adapter.findOne<RefreshIndex>({
+    model: "firstPartyRefresh",
+    where: [
+      { field: "tokenHash", value: tokenHash(ctx, "refresh", refreshToken) },
+    ],
+  });
+}
+
+async function requireCurrentProviderRefresh(
+  ctx: GenericEndpointContext,
+  family: FirstPartyTokenFamily,
+  index: RefreshIndex,
+) {
+  const token = await ctx.context.adapter.findOne<RefreshRow>({
+    model: "oauthRefreshToken",
+    where: [{ field: "id", value: index.providerTokenId }],
+  });
+  if (
+    !token ||
+    token.revoked ||
+    token.expiresAt <= new Date() ||
+    token.referenceId !== family.id ||
+    token.clientId !== family.clientId ||
+    token.userId !== family.userId ||
+    getConfirmationJkt(token.confirmation) !== family.dpopJkt
+  )
+    throw invalidGrant();
+  return token;
+}
+
+async function readRefreshReceipt(
+  ctx: GenericEndpointContext,
+  refresh: RefreshIndex,
+  attempt: string,
+  requestBinding: string,
+): Promise<(OAuthTokenResponse & { refresh_token: string }) | null> {
+  const record = await ctx.context.adapter.findOne<{
+    value: string;
+    expiresAt: Date;
+  }>({
+    model: "verification",
+    where: [
+      { field: "identifier", value: refreshReceiptIdentifier(refresh.id) },
+    ],
+  });
+  if (!record || record.expiresAt <= new Date()) return null;
+  const decoded = await symmetricDecrypt({
+    key: ctx.context.secretConfig,
+    data: record.value,
+  });
+  const receipt = refreshReceiptSchema.parse(JSON.parse(decoded));
+  if (
+    receipt.refreshId !== refresh.id ||
+    receipt.attempt !== attempt ||
+    receipt.requestBinding !== requestBinding
+  )
+    return null;
+  const remaining = receipt.response.expires_at - Math.ceil(Date.now() / 1000);
+  if (remaining < 1) return null;
+  return {
+    ...receipt.response,
+    id_token: receipt.response.id_token,
+    expires_in: Math.min(receipt.response.expires_in, remaining),
+  };
 }
 
 async function issue(

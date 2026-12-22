@@ -2059,6 +2059,37 @@ for (const database of ["sqlite", "postgres"] as const)
       ).toBe(1);
     });
 
+    it("returns the committed result for the same refresh attempt across concurrent requests", async () => {
+      const f = await fixture(database);
+      const tokens = await f.redeem(
+        (await f.step((await f.start()).body)).body.authorization_code!,
+      );
+      const request = {
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token!,
+        refresh_attempt: randomBytes(32).toString("base64url"),
+      };
+      const [issued, recovered] = await Promise.all([
+        f.tokenRequest(request),
+        f.tokenRequest(request),
+      ]);
+      expect(issued.response.status).toBe(200);
+      expect(recovered.response.status).toBe(200);
+      expect(issued.body.refresh_token).not.toBe(tokens.refresh_token);
+      expect(recovered.body).toMatchObject({
+        access_token: issued.body.access_token,
+        refresh_token: issued.body.refresh_token,
+        auth_session: issued.body.auth_session,
+      });
+      expect(
+        await f.context.adapter.count({
+          model: "firstPartyRefresh",
+          where: [{ field: "status", value: "active" }],
+        }),
+      ).toBe(1);
+      expect((await f.access(recovered.body.access_token)).status).toBe(200);
+    });
+
     it("serializes concurrent refresh and commits reuse revocation", async () => {
       const f = await fixture(database);
       const tokens = await f.redeem(
