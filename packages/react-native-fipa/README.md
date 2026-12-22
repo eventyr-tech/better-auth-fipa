@@ -122,6 +122,12 @@ storage and have no consumer storage/crypto/fetch replacement hooks. Configure
 resources and callback URIs consistently with the server. See the example app
 for the complete UI handling.
 
+Enable `retryableRefresh: true` after deploying an issuer that supports it. The
+SDK persists the refresh attempt before sending it, so a temporary token
+endpoint failure leaves a session eligible for retry after backoff or app
+relaunch. The issuer checks the existing grant and device proof before returning
+a committed result.
+
 ## Android configuration
 
 The same `createNativeFirstPartyClient` selects the compiled Android modules.

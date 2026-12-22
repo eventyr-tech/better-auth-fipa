@@ -43,7 +43,12 @@ const random = () => randomBytes(32).toString("base64url");
 const hash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest();
 async function fixture(
-  options: { ios?: boolean; emailOTP?: boolean; development?: boolean } = {},
+  options: {
+    ios?: boolean;
+    emailOTP?: boolean;
+    development?: boolean;
+    retryableRefresh?: boolean;
+  } = {},
 ) {
   const deployment = {
     allowDevelopmentAuthentication: true,
@@ -432,6 +437,7 @@ async function fixture(
     scopes: ["offline_access"],
     resources: [],
     allowInsecureLoopback: true,
+    retryableRefresh: options.retryableRefresh ?? false,
   };
   const completeBrowser = async (url: string) => {
     const authorization = new URL(url);
@@ -786,6 +792,190 @@ describe("FiPA client against real Better Auth endpoints", () => {
       expect(refreshAttempt).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    [429, false],
+    [503, false],
+    [503, true],
+  ] as const)(
+    "resumes a saved session after HTTP %i (server committed: %s)",
+    async (status, committed) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const attempts: (string | null)[] = [];
+      let issuedRefresh: string | undefined;
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        attempts.push(
+          new URLSearchParams(request.body ?? "").get("refresh_attempt"),
+        );
+        if (attempts.length === 1) {
+          if (committed) {
+            const issued = await send(request);
+            expect(issued.status).toBe(200);
+            issuedRefresh = z
+              .object({ refresh_token: z.string() })
+              .parse(JSON.parse(issued.body)).refresh_token;
+          }
+          return { url: request.url, status, body: "temporarily unavailable" };
+        }
+        return send(request);
+      };
+
+      await expect(f.client.restore("slot")).rejects.toMatchObject({
+        code: "request_failed",
+        httpStatus: status,
+      });
+      expect(f.storage.record.sessionJSON).not.toBeNull();
+      const retry = createFirstPartyClientCore(f.config, f.ports);
+      await expect(retry.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(attempts[1]).toBe(attempts[0]);
+      const session = z
+        .object({ refreshToken: z.string() })
+        .parse(JSON.parse(f.storage.record.sessionJSON!));
+      if (committed) expect(session.refreshToken).toBe(issuedRefresh);
+      await expect(retry.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts[2]).not.toBe(attempts[1]);
+    },
+  );
+
+  it("honors Retry-After on the next protected request without losing the session", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const client = createFirstPartyClientCore(
+      { ...f.config, storageNamespace: "retry-after" },
+      f.ports,
+    );
+    const send = f.ports.send;
+    const exchange = vi.fn();
+    f.ports.send = async (request) => {
+      if (!isNonceStage(request, "refresh")) return send(request);
+      exchange();
+      return {
+        url: request.url,
+        status: 429,
+        headers: { "Retry-After": "60" },
+        body: "",
+      };
+    };
+    const resource = `${f.config.issuer}/sdk-resource`;
+    await expect(client.fetch("slot", resource)).rejects.toMatchObject({
+      code: "request_failed",
+      httpStatus: 429,
+    });
+    await expect(client.fetch("slot", resource)).rejects.toMatchObject({
+      code: "request_failed",
+    });
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(f.storage.record.sessionJSON).not.toBeNull();
+  });
+
+  it.each(["response_lost", "cancelled", "storage_failed"] as const)(
+    "recovers a committed refresh after %s without issuing again",
+    async (fault) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const controller = new AbortController();
+      let issuedRefresh: string | undefined;
+      const attempts: string[] = [];
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        const attempt = new URLSearchParams(request.body ?? "").get(
+          "refresh_attempt",
+        )!;
+        const journal = z
+          .object({ refreshAttempt: z.object({ id: z.string() }) })
+          .parse(JSON.parse(f.storage.record.sessionJSON!));
+        expect(journal.refreshAttempt.id).toBe(attempt);
+        attempts.push(attempt);
+        const result = await send(request);
+        expect(result.status).toBe(200);
+        if (attempts.length === 1) {
+          issuedRefresh = z
+            .object({ refresh_token: z.string() })
+            .parse(JSON.parse(result.body)).refresh_token;
+          if (fault === "response_lost")
+            throw new FirstPartyClientError("request_failed");
+          if (fault === "cancelled") controller.abort();
+          if (fault === "storage_failed")
+            f.storage.faults.rejectTokenCommit = true;
+        }
+        return result;
+      };
+
+      await expect(
+        f.client.restore("slot", controller.signal),
+      ).rejects.toMatchObject({
+        code: {
+          response_lost: "request_failed",
+          cancelled: "cancelled",
+          storage_failed: "vault_storage_failed",
+        }[fault],
+      });
+      f.storage.faults.rejectTokenCommit = false;
+      const restarted = createFirstPartyClientCore(f.config, f.ports);
+      await expect(restarted.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      const saved = z
+        .object({ refreshToken: z.string() })
+        .parse(JSON.parse(f.storage.record.sessionJSON!));
+      expect(saved.refreshToken).toBe(issuedRefresh);
+      expect(attempts).toEqual([attempts[0], attempts[0]]);
+    },
+  );
+
+  it("preserves the journal if an older issuer rejects the refresh extension", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const send = f.ports.send;
+    f.ports.send = async (request) =>
+      isNonceStage(request, "refresh")
+        ? { url: request.url, status: 400, body: '{"error":"invalid_grant"}' }
+        : send(request);
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      code: "request_failed",
+    });
+    expect(f.storage.record.sessionJSON).not.toBeNull();
+    f.ports.send = send;
+    await expect(f.client.restore("slot")).resolves.toMatchObject({
+      kind: "authenticated",
+    });
+  });
+
+  it("keeps reuse revocation for a different refresh attempt", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const send = f.ports.send;
+    let exchanged = false;
+    f.ports.send = async (request) => {
+      if (!isNonceStage(request, "refresh")) return send(request);
+      if (!exchanged) {
+        const issued = await send(request);
+        expect(issued.status).toBe(200);
+        exchanged = true;
+        return { url: request.url, status: 503, body: "" };
+      }
+      const form = new URLSearchParams(request.body ?? "");
+      form.set("refresh_attempt", random());
+      return send({ ...request, body: form.toString() });
+    };
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      httpStatus: 503,
+    });
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      code: "reauthentication_required",
+    });
+    expect(f.storage.record.sessionJSON).toBeNull();
+  });
 
   const nonceResponse = (url: string, resource: boolean) => ({
     url,

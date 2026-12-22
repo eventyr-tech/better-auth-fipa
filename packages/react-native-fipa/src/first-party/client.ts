@@ -65,6 +65,12 @@ const activeSchema = z.strictObject({
   phase: z.literal("active"),
   authSession: capability,
   refreshToken: capability.nullable(),
+  refreshAttempt: z
+    .strictObject({
+      id: digest,
+      retryAt: z.number().int().positive().optional(),
+    })
+    .optional(),
   scopes: z.array(identifier),
   detachedInteraction: z.literal(true).optional(),
   account: accountSchema,
@@ -217,6 +223,8 @@ export interface FirstPartyClientConfiguration {
   accessibility?: "when-unlocked" | "after-first-unlock";
   /** Development only: allow HTTP on localhost, valid .localhost names and loopback literals. Defaults to false. */
   allowInsecureLoopback?: boolean;
+  /** Enable after deploying an issuer that supports recoverable refresh attempts. */
+  retryableRefresh?: boolean;
   browser?: { redirectUri: string };
 }
 
@@ -378,7 +386,7 @@ export function createFirstPartyClientCore(
       result: T;
     }>,
     signal?: AbortSignal,
-    preserveSession = false,
+    preserveSession: boolean | "refresh" = false,
   ): Promise<T> {
     let issued: IssuedCandidate | undefined;
     try {
@@ -407,10 +415,10 @@ export function createFirstPartyClientCore(
           }
         },
         signal,
-        { preserveSession },
+        { preserveSession: Boolean(preserveSession) },
       );
     } catch (error) {
-      if (!issued) throw error;
+      if (!issued || preserveSession === "refresh") throw error;
       const safe =
         error instanceof FirstPartyClientError
           ? error
@@ -608,10 +616,16 @@ export function createFirstPartyClientCore(
     const response = await post(tx, identity, "/oauth2/token", form);
     if (response.status !== 200) {
       const grant = z
-        .object({ error: z.literal("invalid_grant") })
+        .object({
+          error: z.literal("invalid_grant"),
+          fipa_refresh_recovery: z.literal(1).optional(),
+        })
         .safeParse(response.body);
       const rejectedGrant =
-        (response.status === 400 || response.status === 401) && grant.success;
+        (response.status === 400 || response.status === 401) &&
+        grant.success &&
+        (!form.has("refresh_attempt") ||
+          grant.data.fipa_refresh_recovery === 1);
       throw new FirstPartyClientError(
         rejectedGrant ? "reauthentication_required" : "request_failed",
         undefined,
@@ -799,6 +813,7 @@ export function createFirstPartyClientCore(
     tx: SlotTransaction,
     identity: NativeIdentity,
     session: Active,
+    attempt?: string,
   ) {
     if (!session.refreshToken)
       throw new FirstPartyClientError("reauthentication_required");
@@ -809,6 +824,7 @@ export function createFirstPartyClientCore(
         grant_type: "refresh_token",
         client_id: config.clientId,
         refresh_token: session.refreshToken,
+        ...(attempt === undefined ? {} : { refresh_attempt: attempt }),
       }),
       session.authSession,
     );
@@ -816,6 +832,92 @@ export function createFirstPartyClientCore(
       throw new FirstPartyClientError("invalid_response");
     if (session.detachedInteraction) next.session.detachedInteraction = true;
     return next;
+  }
+
+  async function prepareRefresh(slot: string, signal?: AbortSignal) {
+    if (!config.retryableRefresh) return undefined;
+    return run<string | undefined>(
+      slot,
+      async (tx) => {
+        const { identity, session } = read(tx);
+        const active = activeSession(session);
+        if (
+          !identity ||
+          !session ||
+          !active?.refreshToken ||
+          active.refreshAttempt
+        ) {
+          tx.readOnly();
+          return { identity, session, result: active?.refreshAttempt?.id };
+        }
+        const { id } = await ports.crypto.transaction();
+        return {
+          identity,
+          session: replaceActive(session, {
+            ...active,
+            refreshAttempt: { id },
+          }),
+          result: id,
+        };
+      },
+      signal,
+      true,
+    );
+  }
+
+  type RefreshOutcome =
+    Awaited<ReturnType<typeof refresh>> | FirstPartyClientError;
+  async function refreshSavedSession(
+    tx: SlotTransaction,
+    identity: NativeIdentity,
+    session: Session,
+    attempt: string | undefined,
+  ) {
+    const active = activeSession(session);
+    if (!active) throw new FirstPartyClientError("reauthentication_required");
+    if (active.refreshAttempt?.id !== attempt) {
+      // A concurrent operation changed the session after preparation.
+      tx.readOnly();
+      throw new FirstPartyClientError("request_failed");
+    }
+    const backoff = active.refreshAttempt?.retryAt;
+    if (attempt && backoff && backoff > Date.now()) {
+      tx.readOnly();
+      return {
+        identity,
+        session,
+        result: new FirstPartyClientError(
+          "request_failed",
+          undefined,
+          undefined,
+          { retryAt: backoff },
+        ),
+      };
+    }
+    try {
+      const next = await refresh(tx, identity, active, attempt);
+      return {
+        identity,
+        session: replaceActive(session, next.session),
+        result: next,
+      };
+    } catch (error) {
+      if (!attempt || !(error instanceof FirstPartyClientError)) throw error;
+      if (error.code === "reauthentication_required") {
+        await tx.clearSession();
+        throw error;
+      }
+      // Other failures leave the journaled attempt recoverable.
+      if (error.retryAt === undefined) throw error;
+      return {
+        identity,
+        session: replaceActive(session, {
+          ...active,
+          refreshAttempt: { id: attempt, retryAt: error.retryAt },
+        }),
+        result: error,
+      };
+    }
   }
   function resourceRequest(url: string, input: ResourceRequest) {
     try {
@@ -980,7 +1082,14 @@ export function createFirstPartyClientCore(
               cached.refreshToken === active.refreshToken &&
               cached.authSession === active.authSession
                 ? cached.token
-                : (await refresh(tx, identity, active)).token.token;
+                : (
+                    await refresh(
+                      tx,
+                      identity,
+                      active,
+                      active.refreshAttempt?.id,
+                    )
+                  ).token.token;
             const request = resourceRequest(`${issuer}/first-party/${action}`, {
               method: "POST",
               body: "{}",
@@ -1074,23 +1183,21 @@ export function createFirstPartyClientCore(
       );
       ensureCurrent(slot, version, input.signal);
       if (result.kind === "refresh-required") {
-        const outcome = await run<Awaited<ReturnType<typeof refresh>>>(
+        const attempt = await prepareRefresh(slot, input.signal);
+        ensureCurrent(slot, version, input.signal);
+        const outcome = await run<RefreshOutcome>(
           slot,
           async (tx) => {
             const { identity, session } = await requireIdentity(tx);
-            const active = activeSession(session);
-            if (!session || !active)
+            if (!session)
               throw new FirstPartyClientError("reauthentication_required");
-            const next = await refresh(tx, identity, active);
-            return {
-              identity,
-              session: replaceActive(session, next.session),
-              result: next,
-            };
+            return refreshSavedSession(tx, identity, session, attempt);
           },
           input.signal,
+          attempt ? "refresh" : false,
         );
         ensureCurrent(slot, version, input.signal);
+        if (outcome instanceof FirstPartyClientError) throw outcome;
         access.set(slot, outcome.token);
         continue;
       }
@@ -1545,7 +1652,9 @@ export function createFirstPartyClientCore(
     async restore(slot: string, signal?: AbortSignal): Promise<ClientState> {
       const version = cancellations.get(slot);
       access.delete(slot);
-      const outcome = await run<Outcome | null>(
+      const attempt = await prepareRefresh(slot, signal);
+      ensureCurrent(slot, version, signal);
+      const outcome = await run<Outcome | FirstPartyClientError | null>(
         slot,
         async (tx) => {
           const { identity, session } = await requireIdentity(tx);
@@ -1554,12 +1663,13 @@ export function createFirstPartyClientCore(
             tx.readOnly();
             return { identity, session, result: { session, token: undefined } };
           }
-          const next = await refresh(tx, identity, session);
-          return { identity, session: next.session, result: next };
+          return refreshSavedSession(tx, identity, session, attempt);
         },
         signal,
+        attempt ? "refresh" : false,
       );
       ensureCurrent(slot, version, signal);
+      if (outcome instanceof FirstPartyClientError) throw outcome;
       return outcome ? finish(slot, outcome) : state(slot, null);
     },
     prepareFetch,

@@ -106,8 +106,20 @@ retains its identity references and starts a replacement identity that requires
 fresh authentication. It does not imply that the old remote session was revoked.
 
 A missing key fails closed. Restore does not silently generate another key or
-reuse a session bound to a different identity. Uncertain refresh outcomes favor
-fresh login rather than replaying a request whose consumption is unknown.
+reuse a session bound to a different identity.
+
+The optional `retryableRefresh` client setting enables this profile's refresh
+recovery extension. The client persists an attempt ID beside the refresh token
+before sending it. An interruption leaves that same attempt eligible for retry
+with a fresh DPoP proof. The server persists an encrypted result in the rotation
+transaction. A retry can retrieve the existing result while the old grant and
+issued access token are within their lifetimes, the replacement refresh token is
+active, and the attempt, requested scope, and resources match. A different
+attempt still invokes the existing reuse revocation rules. Expired results,
+revoked or expired credentials, and explicit grant rejection remain subject to
+normal sign-in requirements. Deploy the supporting server before enabling this
+client setting. The FiPA draft defines reauthentication signaling and leaves
+this retry mechanism to the profile.
 
 Server adapters must support real transactions. One-time admission, code and
 refresh consumption, credential binding and revocation use atomic state changes.
