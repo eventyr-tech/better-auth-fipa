@@ -420,6 +420,7 @@ async function refreshNativeTokens(
           )
             return null;
           await requireCurrentProviderRefresh(tx, family, successor);
+          requireEnabledGrant(options, "refresh_token");
           return receipt.response;
         }
       }
@@ -586,6 +587,14 @@ async function readRefreshReceipt(
   };
 }
 
+function requireEnabledGrant(
+  options: NativeTokenOptions,
+  grant: "authorization_code" | "refresh_token",
+): void {
+  if (options.oauth.grantTypes && !options.oauth.grantTypes.includes(grant))
+    throw invalidGrant();
+}
+
 async function issue(
   ctx: GenericEndpointContext,
   options: NativeTokenOptions,
@@ -597,8 +606,7 @@ async function issue(
   nonce?: string,
   legacyPolicies: readonly LegacyClientPolicy[] = [],
 ): Promise<OAuthTokenResponse> {
-  if (options.oauth.grantTypes && !options.oauth.grantTypes.includes(grantType))
-    throw invalidGrant();
+  requireEnabledGrant(options, grantType);
   checkPolicy(options, family, scopes, resources, legacyPolicies);
   // The public minting API calls ctx.json. Keep that return as data inside the
   // transaction; the outer middleware serializes only after commit.

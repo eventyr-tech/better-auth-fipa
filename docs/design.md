@@ -117,15 +117,16 @@ recovery extension. The client persists an attempt ID beside the refresh token
 before sending it. An interruption leaves that same attempt eligible for retry
 with a fresh DPoP proof, including after the client setting is disabled. The
 server persists an encrypted result in the rotation transaction. A retry can
-retrieve the existing result while the old grant and issued access token are
-within their lifetimes, the replacement refresh token is active, and the
-attempt, requested scope, and resources match. A different attempt still invokes
-the existing reuse revocation rules. The receipt keeps the attempt binding until
-the original grant expires. A matching retry after the result expires requires
-sign-in without revoking the replacement family. Revoked or expired credentials
-and explicit grant rejection also require sign-in. Deploy the supporting server
-before enabling this client setting. The FiPA draft defines reauthentication
-signaling and leaves this retry mechanism to the profile.
+retrieve the existing result while the issuer allows refresh grants, the old
+grant and issued access token are within their lifetimes, the replacement
+refresh token is active, and the attempt, requested scope, and resources match.
+A different attempt still invokes the existing reuse revocation rules. The
+receipt keeps the attempt binding until the original grant expires. A matching
+retry after the result expires requires sign-in without revoking the replacement
+family. Revoked or expired credentials and explicit grant rejection also require
+sign-in. Deploy the supporting server before enabling this client setting. The
+FiPA draft defines reauthentication signaling and leaves this retry mechanism to
+the profile.
 
 Server adapters must support real transactions. One-time admission, code and
 refresh consumption, credential binding and revocation use atomic state changes.

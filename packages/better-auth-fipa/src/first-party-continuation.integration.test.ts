@@ -2085,6 +2085,39 @@ for (const database of ["sqlite", "postgres"] as const)
       expect((await f.access(recovered.body.access_token)).status).toBe(200);
     });
 
+    it("denies a matching refresh receipt while refresh grants are disabled", async () => {
+      const f = await fixture(database);
+      const tokens = await f.redeem(
+        (await f.step((await f.start()).body)).body.authorization_code!,
+      );
+      const request = {
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token!,
+        refresh_attempt: randomBytes(32).toString("base64url"),
+      };
+      const issued = await f.tokenRequest(request);
+      expect(issued.response.status).toBe(200);
+      expect(issued.body.refresh_token).not.toBe(tokens.refresh_token);
+
+      f.tokenOptions.oauth.grantTypes = ["authorization_code"];
+      const disabled = await f.tokenRequest(request);
+      expect(disabled.response.status).toBe(400);
+      expect(disabled.body).toMatchObject({
+        error: "invalid_grant",
+        fipa_refresh_recovery: 1,
+      });
+      expect(disabled.body.access_token).toBeUndefined();
+      expect(disabled.body.refresh_token).toBeUndefined();
+
+      f.tokenOptions.oauth.grantTypes = ["authorization_code", "refresh_token"];
+      const recovered = await f.tokenRequest(request);
+      expect(recovered.response.status).toBe(200);
+      expect(recovered.body).toMatchObject({
+        access_token: issued.body.access_token,
+        refresh_token: issued.body.refresh_token,
+      });
+    });
+
     it.each([
       { expired: false, matches: true },
       { expired: true, matches: true },
