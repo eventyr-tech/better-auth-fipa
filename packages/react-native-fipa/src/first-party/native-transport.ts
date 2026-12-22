@@ -48,6 +48,11 @@ export function createNativeProtocolTransport(
         throw new FirstPartyClientError("request_failed");
       }
       if (request.signal.aborted) throw new FirstPartyClientError("cancelled");
+      if (request.beforeDispatch) {
+        await request.beforeDispatch();
+        if (request.signal.aborted)
+          throw new FirstPartyClientError("cancelled");
+      }
       let interrupted!: () => void;
       const cancelled = new Promise<never>((_, reject) => {
         interrupted = () => {

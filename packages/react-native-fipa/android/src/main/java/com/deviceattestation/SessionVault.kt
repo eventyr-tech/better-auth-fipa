@@ -23,6 +23,7 @@ internal interface SessionVaultStorage {
 internal data class VaultSnapshot(
     val leaseId: String,
     val generation: Long,
+    val sessionEpoch: Long,
     val identityJSON: String?,
     val sessionJSON: String?,
     val recoveryRequired: Boolean,
@@ -43,6 +44,7 @@ internal class SessionVault(
     private fun invalidate(record: VaultRecord, recover: Boolean = false) {
         record.generation = successor(record.generation)
         record.sessionJSON = if (recover) record.recoverySessionJSON else null
+        if (record.sessionJSON == null) record.sessionEpoch = record.generation
         record.recoverySessionJSON = record.sessionJSON
         record.rollbackSessionJSON = null
         record.hasInteraction = false
@@ -97,7 +99,11 @@ internal class SessionVault(
         val duration = VaultCodec.duration(leaseMilliseconds)
         return storage.transaction(account) { slot ->
             val record =
-                read(slot, account) ?: VaultRecord(account, generation = slot.generationFloor)
+                read(slot, account) ?: VaultRecord(
+                    account,
+                    generation = slot.generationFloor,
+                    sessionEpoch = slot.generationFloor,
+                )
             record.lease?.let {
                 requireNative(it.expiresAt <= now(), "vault_busy")
                 invalidate(record, it.preserveSession)
@@ -109,10 +115,26 @@ internal class SessionVault(
             VaultSnapshot(
                 id,
                 record.generation,
+                record.sessionEpoch,
                 record.identityJSON,
                 record.sessionJSON,
                 record.recoveryRequired,
             )
+        }
+    }
+
+    fun isSessionCurrent(
+        namespace: String,
+        slotId: String,
+        accessibility: String,
+        sessionEpoch: Double,
+    ): Boolean {
+        val account = VaultCodec.account(namespace, slotId)
+        VaultCodec.policy(accessibility)
+        val expected = VaultCodec.generation(sessionEpoch)
+        return storage.transaction(account) { slot ->
+            val record = read(slot, account)
+            record?.sessionJSON != null && record.sessionEpoch == expected
         }
     }
 
@@ -151,6 +173,7 @@ internal class SessionVault(
             record.rollbackSessionJSON =
                 if (record.lease!!.preserveSession) record.recoverySessionJSON else null
             record.identityJSON = identityJSON
+            if (record.sessionJSON != null && sessionJSON == null) record.sessionEpoch = record.generation
             record.sessionJSON = sessionJSON
             record.recoverySessionJSON = recoverySessionJSON
             record.hasInteraction = hasInteraction
@@ -191,6 +214,7 @@ internal class SessionVault(
 
     fun clearSession(namespace: String, slot: String, id: String, generation: Double) {
         mutate(namespace, slot, id, generation) {
+            it.sessionEpoch = successor(it.generation)
             it.sessionJSON = null
             it.recoverySessionJSON = null
             it.rollbackSessionJSON = null
@@ -209,7 +233,11 @@ internal class SessionVault(
         VaultCodec.policy(accessibility)
         return storage.transaction(account) { slot ->
             val record =
-                read(slot, account) ?: VaultRecord(account, generation = slot.generationFloor)
+                read(slot, account) ?: VaultRecord(
+                    account,
+                    generation = slot.generationFloor,
+                    sessionEpoch = slot.generationFloor,
+                )
             invalidate(record)
             write(slot, record)
             record.generation

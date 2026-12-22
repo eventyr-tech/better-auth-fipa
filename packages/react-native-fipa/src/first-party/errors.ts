@@ -31,13 +31,31 @@ export type FirstPartyErrorCode =
   | "vault_storage_failed"
   | "vault_policy_mismatch";
 
+export type KeychainFailure = Readonly<{
+  operation: "read" | "update" | "add";
+  status: number;
+}>;
+
+type ErrorDiagnostics = {
+  httpStatus?: number | undefined;
+  keychainFailure?: KeychainFailure | undefined;
+  requestId?: string | undefined;
+  retryAt?: number | undefined;
+};
+
 /** No original exception, response, capability, or native message is retained. */
 export class FirstPartyClientError extends Error {
   override readonly name = "FirstPartyClientError";
+  readonly httpStatus: number | undefined;
+  readonly keychainFailure: KeychainFailure | undefined;
+  readonly requestId: string | undefined;
+  readonly retryAt: number | undefined;
+
   constructor(
     readonly code: FirstPartyErrorCode,
     readonly cleanup?: "complete" | "not-owned" | "uncertain",
     readonly remoteCleanup?: "confirmed" | "unconfirmed",
+    { httpStatus, keychainFailure, requestId, retryAt }: ErrorDiagnostics = {},
   ) {
     super(
       code === "app_attest_unavailable"
@@ -50,6 +68,10 @@ export class FirstPartyClientError extends Error {
               ? "Session storage is unavailable. Rebuild the app with the SDK native modules and the AsyncStorage peer dependency for development mode."
               : "The authentication operation could not be completed.",
     );
+    this.httpStatus = httpStatus;
+    this.keychainFailure = keychainFailure;
+    this.requestId = requestId;
+    this.retryAt = retryAt;
   }
 }
 
@@ -68,13 +90,50 @@ const nativeCodes = new Set<FirstPartyErrorCode>([
 ]);
 
 export function vaultError(error: unknown): FirstPartyClientError {
-  const code =
+  const nativeCode =
     error !== null && typeof error === "object" && "code" in error
       ? error.code
       : undefined;
-  return new FirstPartyClientError(
-    typeof code === "string" && nativeCodes.has(code as FirstPartyErrorCode)
-      ? (code as FirstPartyErrorCode)
-      : "vault_storage_failed",
-  );
+  const code =
+    typeof nativeCode === "string" &&
+    nativeCodes.has(nativeCode as FirstPartyErrorCode)
+      ? (nativeCode as FirstPartyErrorCode)
+      : "vault_storage_failed";
+  const keychainFailure = readKeychainFailure(error, code);
+  return new FirstPartyClientError(code, undefined, undefined, {
+    keychainFailure,
+  });
+}
+
+function readKeychainFailure(
+  error: unknown,
+  code: FirstPartyErrorCode,
+): KeychainFailure | undefined {
+  if (
+    (code !== "vault_locked" &&
+      code !== "vault_unavailable" &&
+      code !== "vault_storage_failed") ||
+    !error ||
+    typeof error !== "object" ||
+    !("domain" in error) ||
+    error.domain !== "DeviceAttestation.SessionVault.Keychain" ||
+    !("userInfo" in error) ||
+    !error.userInfo ||
+    typeof error.userInfo !== "object"
+  )
+    return undefined;
+  const info = error.userInfo;
+  const operation =
+    "keychainOperation" in info ? info.keychainOperation : undefined;
+  const status = "keychainStatus" in info ? info.keychainStatus : undefined;
+  if (
+    (operation === "read" || operation === "update" || operation === "add") &&
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= -2147483648 &&
+    status <= 2147483647 &&
+    status !== 0
+  )
+    return { operation, status };
+  return undefined;
 }

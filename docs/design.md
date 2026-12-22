@@ -31,6 +31,25 @@ authorization codes and token families. Resource handlers use
 state. Cookie authentication or generic bearer-token validation cannot replace
 that resource guard.
 
+Resource guards return a generic unauthorized response to the requester. The
+server-side error carries a non-enumerable `resourceVerificationFailure` with a
+bounded profile, stage and reason for host diagnostics. Hosts can correlate this
+with their request ID without recording tokens, proofs or provider exceptions.
+
+The native client reports an explicit token grant rejection as
+`reauthentication_required`. Other failed HTTP exchanges use `request_failed`
+and include the numeric status when available.
+
+Native clients in the same JavaScript runtime coordinate credential preparation
+and refresh per account slot in a shared storage namespace. Aborting a queued
+request releases its caller immediately. Regular resource requests release their
+read-only vault lease before signing and sending, so slow responses do not block
+other requests. Refresh owns its lease until token rotation is committed.
+Protected resource requests check the durable session epoch before each
+dispatch, including a nonce retry, and before returning the response. The checks
+do not acquire a lease. Sign-out advances the epoch across runtimes, and token
+rotation keeps the current epoch.
+
 ## Native authentication flow
 
 1. The SDK prepares an account slot and native signing keys.
@@ -91,8 +110,23 @@ retains its identity references and starts a replacement identity that requires
 fresh authentication. It does not imply that the old remote session was revoked.
 
 A missing key fails closed. Restore does not silently generate another key or
-reuse a session bound to a different identity. Uncertain refresh outcomes favor
-fresh login rather than replaying a request whose consumption is unknown.
+reuse a session bound to a different identity.
+
+The optional `retryableRefresh` client setting enables this profile's refresh
+recovery extension. The client persists an attempt ID beside the refresh token
+before sending it. An interruption leaves that same attempt eligible for retry
+with a fresh DPoP proof, including after the client setting is disabled. The
+server persists an encrypted result in the rotation transaction. A retry can
+retrieve the existing result while the issuer allows refresh grants, the old
+grant and issued access token are within their lifetimes, the replacement
+refresh token is active, and the attempt, requested scope, and resources match.
+A different attempt still invokes the existing reuse revocation rules. The
+receipt keeps the attempt binding until the original grant expires. A matching
+retry after the result expires requires sign-in without revoking the replacement
+family. Revoked or expired credentials and explicit grant rejection also require
+sign-in. Deploy the supporting server before enabling this client setting. The
+FiPA draft defines reauthentication signaling and leaves this retry mechanism to
+the profile.
 
 Server adapters must support real transactions. One-time admission, code and
 refresh consumption, credential binding and revocation use atomic state changes.

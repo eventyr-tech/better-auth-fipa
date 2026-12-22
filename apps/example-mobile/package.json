@@ -13,11 +13,11 @@
   },
   "dependencies": {
     "@eventyr-tech/react-native-fipa": "workspace:*",
-    "expo": "57.0.6",
-    "expo-build-properties": "~57.0.21",
-    "expo-dev-client": "57.0.6",
+    "expo": "57.0.34",
+    "expo-build-properties": "~57.0.24",
+    "expo-dev-client": "57.0.22",
     "react": "19.2.3",
-    "react-native": "0.86.0",
+    "react-native": "0.86.3",
     "react-native-dpop": "1.0.0",
     "@react-native-async-storage/async-storage": "2.2.0"
   },

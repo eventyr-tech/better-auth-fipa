@@ -36,6 +36,7 @@ struct VaultRecord: Codable {
   let account: String
   let accessibility: VaultAccessibility
   var generation: Int64
+  var sessionEpoch: Int64? = nil
   var identityJSON: String?
   var sessionJSON: String?
   var recoverySessionJSON: String?
@@ -48,6 +49,7 @@ struct VaultRecord: Codable {
 struct VaultSnapshot {
   let leaseId: String
   let generation: Int64
+  let sessionEpoch: Int64
   let identityJSON: String?
   let sessionJSON: String?
   let recoveryRequired: Bool
@@ -93,8 +95,21 @@ final class SessionVault {
       record.lease = VaultLease(id: id, expiresAt: now() + duration, preserveSession: preserveSession)
       try write(record)
       return VaultSnapshot(leaseId: id, generation: record.generation,
+        sessionEpoch: record.sessionEpoch ?? 0,
         identityJSON: record.identityJSON, sessionJSON: record.sessionJSON,
         recoveryRequired: record.recoveryRequired)
+    }
+  }
+
+  /// A resource response can check sign-out while another operation owns the lease.
+  func isSessionCurrent(namespace: String, slot: String, accessibility: VaultAccessibility,
+                        sessionEpoch: Double) throws -> Bool {
+    let account = try Self.account(namespace: namespace, slot: slot)
+    let expected = try Self.generation(sessionEpoch)
+    return try locked {
+      guard let record = try read(account) else { return false }
+      guard record.accessibility == accessibility else { throw SessionVaultError.policyMismatch }
+      return record.sessionJSON != nil && (record.sessionEpoch ?? 0) == expected
     }
   }
 
@@ -113,6 +128,7 @@ final class SessionVault {
       record.generation = try successor(record.generation)
       record.rollbackSessionJSON = record.lease?.preserveSession == true ? record.recoverySessionJSON : nil
       record.identityJSON = identityJSON
+      if record.sessionJSON != nil && sessionJSON == nil { record.sessionEpoch = record.generation }
       record.sessionJSON = sessionJSON
       record.recoverySessionJSON = recoverySessionJSON
       record.hasInteraction = hasInteraction
@@ -168,6 +184,7 @@ final class SessionVault {
     let expected = try Self.generation(generation)
     try locked {
       var record = try owned(account, leaseId: leaseId, generation: expected)
+      record.sessionEpoch = try successor(record.generation)
       record.sessionJSON = nil
       record.recoverySessionJSON = nil
       record.rollbackSessionJSON = nil
@@ -256,6 +273,7 @@ final class SessionVault {
           let record = try? JSONDecoder().decode(VaultRecord.self, from: bytes),
           record.version == 1, record.account == account,
           record.generation >= 0, record.generation <= Self.maximumGeneration,
+          (record.sessionEpoch ?? 0) >= 0, (record.sessionEpoch ?? 0) <= Self.maximumGeneration,
           record.lease == nil || (record.lease!.id.utf8.count == 43 && record.lease!.expiresAt.isFinite) else {
       throw SessionVaultError.corrupt
     }
@@ -275,6 +293,7 @@ final class SessionVault {
   private func invalidate(_ record: inout VaultRecord, recover: Bool = false) throws {
     record.generation = try successor(record.generation)
     record.sessionJSON = recover ? record.recoverySessionJSON : nil
+    if record.sessionJSON == nil { record.sessionEpoch = record.generation }
     record.recoverySessionJSON = record.sessionJSON
     record.rollbackSessionJSON = nil
     record.hasInteraction = false

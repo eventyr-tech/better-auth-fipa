@@ -110,7 +110,7 @@ assurance to a Better Auth flow.
 ## Requirements
 
 - Node.js 22.13 or newer for the runtime;
-- Better Auth `>=1.7.5 <1.8.0` (stable releases);
+- Better Auth `>=1.7.16 <1.8.0` (stable releases);
 - `@better-auth/oauth-provider` when OAuth enforcement is used;
 - a database adapter that implements Better Auth 1.7 atomic verification-value
   consumption and guarded increments.
@@ -223,7 +223,7 @@ Better Auth's plugin schema contract. Generate your application schema after
 adding the plugin:
 
 ```sh
-npx auth@1.7.5 generate
+npx auth@1.7.16 generate
 ```
 
 Review and apply the generated migration using the workflow for your adapter.
@@ -404,38 +404,12 @@ consumer. Other adapters remain unverified until they pass the same contracts.
 
 ### Drizzle/PostgreSQL compatibility
 
-The supported Drizzle baseline is Better Auth **1.7.5**, Drizzle ORM **0.45.2**,
-and `@better-auth/drizzle-adapter@1.7.5` **with the included compatibility
-patch**. Unpatched 1.7.5 does not preserve guarded updates under PostgreSQL
-contention. The patch applies the runtime fix from
-[Better Auth PR #11331](https://github.com/better-auth/better-auth/pull/11331)
-(commit `d14b9fa8cd5d16563f2a47cac05567d6501446c0`) to both adapter entry
-points. It does not change this plugin's authentication behavior or add an
-adapter shim.
-
-Installing this package does **not** automatically patch your dependencies. In
-the server application's workspace root, copy the supplied patch:
-
-```sh
-mkdir -p patches
-cp node_modules/@eventyr-tech/better-auth-fipa/docs/@better-auth__drizzle-adapter@1.7.5.patch patches/
-```
-
-Merge this entry into `pnpm-workspace.yaml`, preserving existing patches:
-
-```yaml
-patchedDependencies:
-  "@better-auth/drizzle-adapter@1.7.5": patches/@better-auth__drizzle-adapter@1.7.5.patch
-```
-
-Run `pnpm install` and commit the patch, workspace configuration, and lockfile.
-Keep Better Auth and its adapter pinned to 1.7.5 for this baseline; newer
-versions are not implicitly covered by this patch. CI and deployments should use
-`pnpm install --frozen-lockfile`. In a monorepo, copy from the server
-workspace's `node_modules` if the package is not installed at the root. Remove
-the patch only after upgrading to an upstream version containing the fix and
-rerunning the PostgreSQL contracts. SQLite/Kysely and PostgreSQL/Kysely do not
-need this patch.
+The tested Drizzle baseline is Better Auth **1.7.16**, its bundled Drizzle
+adapter, and Drizzle ORM **0.45.2**. Better Auth 1.7.16 includes the
+[upstream guarded update fix](https://github.com/better-auth/better-auth/pull/11331).
+If you installed the earlier compatibility patch, remove its pnpm configuration
+and patch file when upgrading, then regenerate the lockfile and run the
+PostgreSQL contracts.
 
 See [docs/design.md](docs/design.md) for the authentication architecture,
 platform trust distinctions, security invariants and extension boundaries.

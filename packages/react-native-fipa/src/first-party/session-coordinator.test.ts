@@ -18,12 +18,14 @@ function fixture() {
   const snapshot = {
     leaseId: "a".repeat(43),
     generation: 5,
+    sessionEpoch: 0,
     identityJSON: JSON.stringify({ keyAlias: "retained-key" }),
     sessionJSON: JSON.stringify({ refreshToken: "old-secret" }),
     recoveryRequired: false,
   };
   const native = {
     acquire: vi.fn().mockResolvedValue(snapshot),
+    isSessionCurrent: vi.fn().mockResolvedValue(true),
     commit: vi.fn().mockResolvedValue(6),
     renew: vi.fn().mockResolvedValue(undefined),
     abandon: vi.fn().mockResolvedValue(6),
@@ -135,6 +137,7 @@ describe("native session coordination", () => {
     native.acquire.mockResolvedValue({
       leaseId: "a".repeat(43),
       generation: 5,
+      sessionEpoch: 0,
       identityJSON: null,
       sessionJSON: '{"nested":{"b":2,"a":1},"values":[1,2]}',
       recoveryRequired: false,
@@ -149,6 +152,33 @@ describe("native session coordination", () => {
         });
       }),
     ).resolves.toBe("ok");
+  });
+
+  it("can release an unchanged record without rewriting its recovery state", async () => {
+    const { coordinator, native } = fixture();
+    const controller = new AbortController();
+    native.release.mockImplementation(() => {
+      controller.abort();
+      return Promise.resolve();
+    });
+    await expect(
+      coordinator.run(
+        "slot",
+        (tx) => {
+          tx.readOnly("release");
+          return Promise.resolve({
+            identity: tx.identity,
+            session: tx.session,
+            result: "unchanged",
+          });
+        },
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ code: "cancelled", cleanup: "complete" });
+    expect(native.release).toHaveBeenCalledOnce();
+    expect(native.commit).not.toHaveBeenCalled();
+    expect(native.abandon).not.toHaveBeenCalled();
+    expect(native.discard).not.toHaveBeenCalled();
   });
 
   it("keeps a read-only session when cancellation races its completed commit", async () => {
@@ -607,6 +637,93 @@ describe("native session coordination", () => {
       });
       expect(operation).not.toHaveBeenCalled();
       expect(native.abandon).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["read", "update", "add"])(
+    "retains only safe iOS Keychain failure details for %s",
+    async (operation) => {
+      const { native, coordinator, update } = fixture();
+      const error = {
+        code: "vault_unavailable",
+        domain: "DeviceAttestation.SessionVault.Keychain",
+        message: "private message",
+        userInfo: {
+          keychainOperation: operation,
+          keychainStatus: -25291,
+          account: "private",
+        },
+      };
+      if (operation === "read") native.acquire.mockRejectedValueOnce(error);
+      else native.commit.mockRejectedValueOnce(error);
+
+      const failure = await coordinator
+        .run("slot", () => Promise.resolve(update))
+        .catch((reason: unknown) => reason);
+
+      expect(failure).toMatchObject({
+        code: "vault_unavailable",
+        keychainFailure: { operation, status: -25291 },
+      });
+      expect(JSON.stringify(failure)).not.toContain("private");
+    },
+  );
+
+  it("reports a Keychain failure during cleanup while preserving the initiating failure", async () => {
+    const { native, coordinator } = fixture();
+    native.abandon.mockRejectedValueOnce({
+      code: "vault_locked",
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      userInfo: { keychainOperation: "update", keychainStatus: -25308 },
+    });
+    const failure = new FirstPartyClientError(
+      "request_failed",
+      undefined,
+      undefined,
+      {
+        httpStatus: 503,
+        requestId: "test-request-id",
+      },
+    );
+
+    await expect(
+      coordinator.run("slot", () => Promise.reject(failure)),
+    ).rejects.toMatchObject({
+      code: "request_failed",
+      cleanup: "uncertain",
+      httpStatus: 503,
+      requestId: "test-request-id",
+      keychainFailure: { operation: "update", status: -25308 },
+    });
+  });
+
+  it.each([
+    { domain: "Unrelated", keychainOperation: "read", keychainStatus: -25291 },
+    {
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      keychainOperation: "unknown",
+      keychainStatus: -25291,
+    },
+    {
+      domain: "DeviceAttestation.SessionVault.Keychain",
+      keychainOperation: "read",
+      keychainStatus: "-25291",
+    },
+  ])(
+    "drops malformed or unrelated native diagnostics",
+    async ({ domain, ...userInfo }) => {
+      const { native, coordinator, update } = fixture();
+      native.acquire.mockRejectedValueOnce({
+        code: "vault_unavailable",
+        domain,
+        userInfo,
+      });
+      await expect(
+        coordinator.run("slot", () => Promise.resolve(update)),
+      ).rejects.toMatchObject({
+        code: "vault_unavailable",
+        keychainFailure: undefined,
+      });
     },
   );
 

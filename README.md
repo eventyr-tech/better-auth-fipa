@@ -20,8 +20,9 @@ the existing protocol.
 > [!WARNING] These packages are alpha software. APIs and database schemas may
 > change before the first stable release.
 
-Drizzle/PostgreSQL consumers must apply the
-[documented Better Auth 1.7.5 compatibility patch](packages/better-auth-fipa/README.md#drizzlepostgresql-compatibility).
+The
+[Drizzle/PostgreSQL baseline](packages/better-auth-fipa/README.md#drizzlepostgresql-compatibility)
+uses Better Auth 1.7.16 or later within the 1.7 series.
 
 | Workspace                                                   | Purpose                                                                                                     |
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |

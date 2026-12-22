@@ -5,6 +5,7 @@ import { FirstPartyClientError, vaultError } from "./errors.ts";
 export type SessionVaultNative = Pick<
   Spec,
   | "acquire"
+  | "isSessionCurrent"
   | "commit"
   | "renew"
   | "abandon"
@@ -19,6 +20,7 @@ type RecordValue = Record<string, unknown> | null;
 export interface SlotTransaction {
   readonly identity: RecordValue;
   readonly session: RecordValue;
+  readonly sessionEpoch: number;
   readonly recoveryRequired: boolean;
   readonly signal: AbortSignal;
   /** Recheck ownership before starting another external side effect. */
@@ -27,8 +29,8 @@ export interface SlotTransaction {
   saveIdentity(identity: Record<string, unknown>): Promise<void>;
   /** Persist sign-out before remote revocation without releasing the slot. */
   clearSession(): Promise<void>;
-  /** Only for application requests that cannot rotate session capabilities. */
-  readOnly(): void;
+  /** Mark an unchanged record. Release without rewriting vault metadata when requested. */
+  readOnly(completion?: "release"): void;
 }
 interface SlotCommit<T> {
   identity: RecordValue;
@@ -103,6 +105,7 @@ export function createSessionCoordinator(
       let timer: ReturnType<typeof setTimeout> | undefined;
       let stopped = false;
       let readOnly = false;
+      let releaseUnchanged = false;
       let journaled = false;
       let failure: FirstPartyClientError | undefined;
       let committedGeneration: number | undefined;
@@ -220,6 +223,8 @@ export function createSessionCoordinator(
           !/^[A-Za-z0-9_-]{43}$/.test(snapshot.leaseId) ||
           !Number.isSafeInteger(snapshot.generation) ||
           snapshot.generation < 0 ||
+          !Number.isSafeInteger(snapshot.sessionEpoch) ||
+          snapshot.sessionEpoch < 0 ||
           typeof snapshot.recoveryRequired !== "boolean"
         )
           throw new FirstPartyClientError("vault_corrupt");
@@ -242,16 +247,18 @@ export function createSessionCoordinator(
               return operation({
                 identity,
                 session,
+                sessionEpoch: snapshot!.sessionEpoch,
                 recoveryRequired: snapshot!.recoveryRequired,
                 signal: controller.signal,
                 checkpoint,
                 saveIdentity,
                 clearSession,
-                readOnly: () => {
+                readOnly: (completion) => {
                   ensureActive();
                   if (journaled)
                     throw new FirstPartyClientError("invalid_state");
                   readOnly = true;
+                  releaseUnchanged = completion === "release";
                 },
               });
             })
@@ -286,22 +293,35 @@ export function createSessionCoordinator(
             !sameRecord(sessionJSON, encode(session)))
         )
           throw new FirstPartyClientError("invalid_state");
-        commitAttemptGeneration = snapshot.generation + 1;
-        const committed = await call(() =>
-          native.commit(
-            namespace,
-            slot,
-            snapshot!.leaseId,
-            snapshot!.generation,
-            identityJSON,
-            sessionJSON,
-            encode(update.recoverySession ?? null),
-            update.hasInteraction === true,
-          ),
-        );
-        committedGeneration = snapshot.generation + 1;
-        if (committed !== snapshot.generation + 1)
-          throw new FirstPartyClientError("vault_corrupt");
+        const nextGeneration = snapshot.generation + 1;
+        if (releaseUnchanged) {
+          await call(() =>
+            native.release(
+              namespace,
+              slot,
+              snapshot!.leaseId,
+              snapshot!.generation,
+            ),
+          );
+          committedGeneration = nextGeneration;
+        } else {
+          commitAttemptGeneration = nextGeneration;
+          const committed = await call(() =>
+            native.commit(
+              namespace,
+              slot,
+              snapshot!.leaseId,
+              snapshot!.generation,
+              identityJSON,
+              sessionJSON,
+              encode(update.recoverySession ?? null),
+              update.hasInteraction === true,
+            ),
+          );
+          committedGeneration = nextGeneration;
+          if (committed !== nextGeneration)
+            throw new FirstPartyClientError("vault_corrupt");
+        }
         // Cancellation concurrent with a successful commit must not expose the
         // result. The invalidation below fences that newly committed generation.
         if (controller.signal.aborted) {
@@ -319,10 +339,11 @@ export function createSessionCoordinator(
               ));
         controller.abort();
         let cleanup: "complete" | "not-owned" | "uncertain" = "not-owned";
+        let keychainFailure = safe.keychainFailure;
         if (snapshot) {
           try {
             if (committedGeneration !== undefined && readOnly) {
-              // This commit changed no capabilities. Cancellation must not turn
+              // This completed lease changed no capabilities. Cancellation must not turn
               // an ordinary resource request into account logout.
               cleanup = "complete";
             } else if (committedGeneration !== undefined) {
@@ -353,6 +374,9 @@ export function createSessionCoordinator(
               cleanup = "complete";
             }
           } catch (cleanupError) {
+            if (cleanupError instanceof FirstPartyClientError) {
+              keychainFailure ??= cleanupError.keychainFailure;
+            }
             cleanup =
               cleanupError instanceof FirstPartyClientError &&
               cleanupError.code === "vault_lost_lease"
@@ -370,13 +394,21 @@ export function createSessionCoordinator(
                 ))
                   ? "complete"
                   : "not-owned";
-              } catch {
+              } catch (discardError) {
+                if (discardError instanceof FirstPartyClientError) {
+                  keychainFailure ??= discardError.keychainFailure;
+                }
                 cleanup = "uncertain";
               }
             }
           }
         }
-        throw new FirstPartyClientError(safe.code, cleanup);
+        throw new FirstPartyClientError(safe.code, cleanup, undefined, {
+          httpStatus: safe.httpStatus,
+          requestId: safe.requestId,
+          retryAt: safe.retryAt,
+          keychainFailure,
+        });
       } finally {
         settled();
         if (timer !== undefined) clearTimeout(timer);
@@ -386,6 +418,15 @@ export function createSessionCoordinator(
         if (!controllers.size && active.get(slot) === controllers)
           active.delete(slot);
       }
+    },
+    async assertSessionCurrent(
+      slot: string,
+      sessionEpoch: number,
+    ): Promise<void> {
+      const current = await call(() =>
+        native.isSessionCurrent(namespace, slot, accessibility, sessionEpoch),
+      );
+      if (current !== true) throw new FirstPartyClientError("cancelled");
     },
     async invalidate(slot: string): Promise<void> {
       // Abort in-process work promptly even if storage is locked. The rejected

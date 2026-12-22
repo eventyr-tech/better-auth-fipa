@@ -146,14 +146,7 @@ export async function createExampleServer(options: {
     accessTokenSeconds: 300,
     maximumAssuranceAgeSeconds: 86400,
   };
-  const oauth = oauthProvider(oauthOptions);
-  // BA 1.7.5's inferred provider endpoint union needs this structural annotation.
-  const oauthPlugin: BetterAuthPlugin = {
-    ...oauth,
-    endpoints: oauth.endpoints as unknown as NonNullable<
-      BetterAuthPlugin["endpoints"]
-    >,
-  };
+  const oauthPlugin = oauthProvider(oauthOptions);
   const authOptions = {
     baseURL: origin,
     secret: options.secret,

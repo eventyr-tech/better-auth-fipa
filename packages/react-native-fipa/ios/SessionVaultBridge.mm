@@ -10,6 +10,12 @@ RCT_EXTERN_METHOD(acquire:(NSString *)storageNamespace
                   preserveSession:(BOOL)preserveSession
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(isSessionCurrent:(NSString *)storageNamespace
+                  slotId:(NSString *)slotId
+                  accessibility:(NSString *)accessibility
+                  sessionEpoch:(double)sessionEpoch
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(commit:(NSString *)storageNamespace
                   slotId:(NSString *)slotId
                   leaseId:(NSString *)leaseId

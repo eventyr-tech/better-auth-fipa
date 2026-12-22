@@ -43,7 +43,12 @@ const random = () => randomBytes(32).toString("base64url");
 const hash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest();
 async function fixture(
-  options: { ios?: boolean; emailOTP?: boolean; development?: boolean } = {},
+  options: {
+    ios?: boolean;
+    emailOTP?: boolean;
+    development?: boolean;
+    retryableRefresh?: boolean;
+  } = {},
 ) {
   const deployment = {
     allowDevelopmentAuthentication: true,
@@ -180,12 +185,7 @@ async function fixture(
             },
           },
         }),
-        {
-          ...oauth,
-          endpoints: oauth.endpoints as unknown as NonNullable<
-            BetterAuthPlugin["endpoints"]
-          >,
-        },
+        oauth,
         createNativeFirstPartyPlugin(nativeOptions),
         {
           id: "sdk-resource-fixture",
@@ -260,7 +260,7 @@ async function fixture(
   };
   if (!options.ios) {
     const registration = z.object({ challengeToken: z.string() }).parse(
-      await auth.api.createDeviceAttestationChallenge!({
+      await auth.api.createDeviceAttestationChallenge({
         body: {
           provider: provider.id,
           applicationId: app,
@@ -270,7 +270,7 @@ async function fixture(
         },
       }),
     );
-    await auth.api.verifyDeviceAttestation!({
+    await auth.api.verifyDeviceAttestation({
       body: {
         challengeToken: registration.challengeToken,
         keyId: providerKey,
@@ -392,6 +392,7 @@ async function fixture(
       },
     },
     send: async (request) => {
+      if (request.beforeDispatch) await request.beforeDispatch();
       requests.push(request);
       controls.beforeSend?.(request.url);
       const response = await auth.handler(
@@ -432,6 +433,7 @@ async function fixture(
     scopes: ["offline_access"],
     resources: [],
     allowInsecureLoopback: true,
+    retryableRefresh: options.retryableRefresh ?? false,
   };
   const completeBrowser = async (url: string) => {
     const authorization = new URL(url);
@@ -743,6 +745,285 @@ describe("FiPA client against real Better Auth endpoints", () => {
     JSON.parse(
       Buffer.from(proof.split(".")[1]!, "base64url").toString(),
     ) as Record<string, unknown>;
+  it.each([
+    [
+      429,
+      JSON.stringify({ error: "temporarily_unavailable" }),
+      "request_failed",
+    ],
+    [503, "<html>Service unavailable</html>", "request_failed"],
+    [401, "", "request_failed"],
+    [403, "<html>Forbidden</html>", "request_failed"],
+    [
+      400,
+      JSON.stringify({ error: "invalid_grant" }),
+      "reauthentication_required",
+    ],
+  ])(
+    "reports failed refresh HTTP %i without reusing a credential",
+    async (status, body, code) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const refreshAttempt = vi.fn<(requestId: string | undefined) => void>();
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        refreshAttempt(request.headers["X-Request-Id"]);
+        return { url: request.url, status, headers: {}, body };
+      };
+
+      const failure = await f.client
+        .restore("slot")
+        .catch((error: unknown) => error);
+      const requestId = refreshAttempt.mock.calls[0]?.[0];
+      expect(requestId).toMatch(/^fipa-[a-z0-9]+-[a-z0-9]+-[a-z0-9]{10}$/);
+      expect(failure).toMatchObject({
+        code,
+        httpStatus: status,
+        requestId,
+      });
+      expect(refreshAttempt).toHaveBeenCalledTimes(1);
+      expect(f.storage.record.sessionJSON).toBeNull();
+      await expect(f.client.restore("slot")).resolves.toMatchObject({
+        kind: "signed-out",
+      });
+      expect(refreshAttempt).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    [429, false],
+    [503, false],
+    [503, true],
+  ] as const)(
+    "resumes a saved session after HTTP %i (server committed: %s)",
+    async (status, committed) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const attempts: (string | null)[] = [];
+      let issuedRefresh: string | undefined;
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        attempts.push(
+          new URLSearchParams(request.body ?? "").get("refresh_attempt"),
+        );
+        if (attempts.length === 1) {
+          if (committed) {
+            const issued = await send(request);
+            expect(issued.status).toBe(200);
+            issuedRefresh = z
+              .object({ refresh_token: z.string() })
+              .parse(JSON.parse(issued.body)).refresh_token;
+          }
+          return { url: request.url, status, body: "temporarily unavailable" };
+        }
+        return send(request);
+      };
+
+      await expect(f.client.restore("slot")).rejects.toMatchObject({
+        code: "request_failed",
+        httpStatus: status,
+      });
+      expect(f.storage.record.sessionJSON).not.toBeNull();
+      const retry = createFirstPartyClientCore(f.config, f.ports);
+      await expect(retry.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(attempts[1]).toBe(attempts[0]);
+      const session = z
+        .object({ refreshToken: z.string() })
+        .parse(JSON.parse(f.storage.record.sessionJSON!));
+      if (committed) expect(session.refreshToken).toBe(issuedRefresh);
+      await expect(retry.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts[2]).not.toBe(attempts[1]);
+    },
+  );
+
+  it.each(["restore", "fetch"] as const)(
+    "recovers a committed refresh through %s after disabling new attempts",
+    async (operation) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const attempts: (string | null)[] = [];
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        attempts.push(
+          new URLSearchParams(request.body ?? "").get("refresh_attempt"),
+        );
+        const response = await send(request);
+        if (attempts.length === 1) {
+          expect(response.status).toBe(200);
+          return { url: request.url, status: 503, body: "" };
+        }
+        return response;
+      };
+      await expect(f.client.restore("slot")).rejects.toMatchObject({
+        httpStatus: 503,
+      });
+      expect(attempts[0]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+      const rolledBack = createFirstPartyClientCore(
+        { ...f.config, retryableRefresh: false },
+        f.ports,
+      );
+      if (operation === "restore") {
+        await expect(rolledBack.restore("slot")).resolves.toMatchObject({
+          kind: "authenticated",
+        });
+      } else {
+        await expect(
+          rolledBack.fetch("slot", f.config.issuer + "/sdk-resource"),
+        ).resolves.toMatchObject({ status: 200 });
+      }
+      expect(attempts).toEqual([attempts[0], attempts[0]]);
+      expect(JSON.parse(f.storage.record.sessionJSON!)).not.toHaveProperty(
+        "refreshAttempt",
+      );
+
+      await expect(rolledBack.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      expect(attempts).toEqual([attempts[0], attempts[0], null]);
+    },
+  );
+
+  it("honors Retry-After on the next protected request without losing the session", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const client = createFirstPartyClientCore(
+      { ...f.config, storageNamespace: "retry-after" },
+      f.ports,
+    );
+    const send = f.ports.send;
+    const exchange = vi.fn();
+    f.ports.send = async (request) => {
+      if (!isNonceStage(request, "refresh")) return send(request);
+      exchange();
+      return {
+        url: request.url,
+        status: 429,
+        headers: { "Retry-After": "60" },
+        body: "",
+      };
+    };
+    const resource = `${f.config.issuer}/sdk-resource`;
+    await expect(client.fetch("slot", resource)).rejects.toMatchObject({
+      code: "request_failed",
+      httpStatus: 429,
+    });
+    await expect(client.fetch("slot", resource)).rejects.toMatchObject({
+      code: "request_failed",
+    });
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(f.storage.record.sessionJSON).not.toBeNull();
+  });
+
+  it.each(["response_lost", "cancelled", "storage_failed"] as const)(
+    "recovers a committed refresh after %s without issuing again",
+    async (fault) => {
+      const f = await fixture({ retryableRefresh: true });
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const controller = new AbortController();
+      let issuedRefresh: string | undefined;
+      const attempts: string[] = [];
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        const attempt = new URLSearchParams(request.body ?? "").get(
+          "refresh_attempt",
+        )!;
+        const journal = z
+          .object({ refreshAttempt: z.object({ id: z.string() }) })
+          .parse(JSON.parse(f.storage.record.sessionJSON!));
+        expect(journal.refreshAttempt.id).toBe(attempt);
+        attempts.push(attempt);
+        const result = await send(request);
+        expect(result.status).toBe(200);
+        if (attempts.length === 1) {
+          issuedRefresh = z
+            .object({ refresh_token: z.string() })
+            .parse(JSON.parse(result.body)).refresh_token;
+          if (fault === "response_lost")
+            throw new FirstPartyClientError("request_failed");
+          if (fault === "cancelled") controller.abort();
+          if (fault === "storage_failed")
+            f.storage.faults.rejectTokenCommit = true;
+        }
+        return result;
+      };
+
+      await expect(
+        f.client.restore("slot", controller.signal),
+      ).rejects.toMatchObject({
+        code: {
+          response_lost: "request_failed",
+          cancelled: "cancelled",
+          storage_failed: "vault_storage_failed",
+        }[fault],
+      });
+      f.storage.faults.rejectTokenCommit = false;
+      const restarted = createFirstPartyClientCore(f.config, f.ports);
+      await expect(restarted.restore("slot")).resolves.toMatchObject({
+        kind: "authenticated",
+      });
+      const saved = z
+        .object({ refreshToken: z.string() })
+        .parse(JSON.parse(f.storage.record.sessionJSON!));
+      expect(saved.refreshToken).toBe(issuedRefresh);
+      expect(attempts).toEqual([attempts[0], attempts[0]]);
+    },
+  );
+
+  it("preserves the journal if an older issuer rejects the refresh extension", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const send = f.ports.send;
+    f.ports.send = async (request) =>
+      isNonceStage(request, "refresh")
+        ? { url: request.url, status: 400, body: '{"error":"invalid_grant"}' }
+        : send(request);
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      code: "request_failed",
+    });
+    expect(f.storage.record.sessionJSON).not.toBeNull();
+    f.ports.send = send;
+    await expect(f.client.restore("slot")).resolves.toMatchObject({
+      kind: "authenticated",
+    });
+  });
+
+  it("keeps reuse revocation for a different refresh attempt", async () => {
+    const f = await fixture({ retryableRefresh: true });
+    await f.respond(await f.client.start("slot"));
+    const send = f.ports.send;
+    let exchanged = false;
+    f.ports.send = async (request) => {
+      if (!isNonceStage(request, "refresh")) return send(request);
+      if (!exchanged) {
+        const issued = await send(request);
+        expect(issued.status).toBe(200);
+        exchanged = true;
+        return { url: request.url, status: 503, body: "" };
+      }
+      const form = new URLSearchParams(request.body ?? "");
+      form.set("refresh_attempt", random());
+      return send({ ...request, body: form.toString() });
+    };
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      httpStatus: 503,
+    });
+    await expect(f.client.restore("slot")).rejects.toMatchObject({
+      code: "reauthentication_required",
+    });
+    expect(f.storage.record.sessionJSON).toBeNull();
+  });
+
   const nonceResponse = (url: string, resource: boolean) => ({
     url,
     status: resource ? 401 : 400,
@@ -790,6 +1071,73 @@ describe("FiPA client against real Better Auth endpoints", () => {
       expect(
         f.requests.filter((request) => isNonceStage(request, stage)),
       ).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    "stops a protected write when another runtime signs out during proof creation (nonce retry: %s)",
+    async (retry) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const url = f.config.issuer + "/sdk-resource";
+      let started!: () => void;
+      const signing = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let finishSigning!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        finishSigning = resolve;
+      });
+      const proof = f.ports.keys.proof;
+      f.ports.keys.proof = async (identity, request) => {
+        if (request.url === url && (request.nonce !== undefined) === retry) {
+          started();
+          await blocked;
+        }
+        return proof(identity, request);
+      };
+      const send = f.ports.send;
+      let challenged = false;
+      f.ports.send = async (request) => {
+        if (request.url === url && retry && !challenged) {
+          await request.beforeDispatch?.();
+          challenged = true;
+          return nonceResponse(url, true);
+        }
+        return send(request);
+      };
+      const dispatches = () =>
+        Number(challenged) +
+        f.requests.filter((request) => request.url === url).length;
+
+      vi.resetModules();
+      const runtime = await import("./client.ts");
+      const other = runtime.createFirstPartyClientCore(f.config, {
+        ...f.ports,
+        send: () =>
+          Promise.reject(new Error("revocation endpoint unavailable")),
+      });
+      const pending = f.client
+        .fetch("slot", url, {
+          method: "POST",
+          body: "one-effect",
+        })
+        .catch((error: unknown) => error);
+      await signing;
+      try {
+        expect(dispatches()).toBe(retry ? 1 : 0);
+        expect(f.resource.effects).toBe(0);
+        await expect(other.logout("slot")).resolves.toMatchObject({
+          kind: "signed-out",
+          remote: "unconfirmed",
+        });
+        expect(f.storage.record.sessionJSON).toBeNull();
+      } finally {
+        finishSigning();
+      }
+      await expect(pending).resolves.toMatchObject({ code: "cancelled" });
+      expect(dispatches()).toBe(retry ? 1 : 0);
+      expect(f.resource.effects).toBe(0);
     },
   );
 
@@ -1126,7 +1474,7 @@ describe("FiPA client against real Better Auth endpoints", () => {
       };
       if (imported) {
         const registration = z.object({ challengeToken: z.string() }).parse(
-          await f.auth.api.createDeviceAttestationChallenge!({
+          await f.auth.api.createDeviceAttestationChallenge({
             body: {
               provider: "app-attest",
               applicationId: f.config.applicationId,
@@ -1136,7 +1484,7 @@ describe("FiPA client against real Better Auth endpoints", () => {
             },
           }),
         );
-        await f.auth.api.verifyDeviceAttestation!({
+        await f.auth.api.verifyDeviceAttestation({
           body: {
             challengeToken: registration.challengeToken,
             keyId: identity.providerKeyId,
@@ -2037,7 +2385,14 @@ describe("FiPA client against real Better Auth endpoints", () => {
         expect(f.storage.record.sessionJSON).not.toBe(before);
       return send(request);
     };
-    const restarted = createFirstPartyClientCore(f.config, f.ports);
+    // A new client in this module shares the access cache. A fresh module
+    // isolates the second runtime's memory while sharing the same native vault.
+    vi.resetModules();
+    const otherRuntime = await import("./client.ts");
+    const restarted = otherRuntime.createFirstPartyClientCore(
+      f.config,
+      f.ports,
+    );
     await expect(
       restarted.fetch("slot", `${f.config.issuer}/sdk-resource`, {
         method: "POST",
@@ -2054,13 +2409,29 @@ describe("FiPA client against real Better Auth endpoints", () => {
   it("does not execute an application operation when rotated-token storage fails", async () => {
     const f = await fixture();
     await f.respond(await f.client.start("slot"));
-    f.storage.faults.rejectTokenCommit = true;
-    const restarted = createFirstPartyClientCore(f.config, f.ports);
+    const send = f.ports.send;
+    const rotatedTokenIssued = vi.fn();
+    f.ports.send = async (request) => {
+      const response = await send(request);
+      if (isNonceStage(request, "refresh") && response.status === 200) {
+        rotatedTokenIssued();
+        // Fail the rotated-token write, after the successful initial snapshot.
+        f.storage.faults.rejectTokenCommit = true;
+      }
+      return response;
+    };
+    vi.resetModules();
+    const otherRuntime = await import("./client.ts");
+    const restarted = otherRuntime.createFirstPartyClientCore(
+      f.config,
+      f.ports,
+    );
     await expect(
       restarted.fetch("slot", `${f.config.issuer}/sdk-resource`, {
         method: "POST",
       }),
     ).rejects.toMatchObject({ code: "vault_storage_failed" });
+    expect(rotatedTokenIssued).toHaveBeenCalledOnce();
     expect(f.resource.calls).toBe(0);
     expect(f.storage.record.sessionJSON).toBeNull();
   });
@@ -2257,7 +2628,9 @@ describe("FiPA client against real Better Auth endpoints", () => {
     const waiting = new Promise<void>((resolve) => {
       started = resolve;
     });
-    f.ports.send = () => {
+    f.ports.send = (request) => {
+      if (request.url.endsWith("/first-party/logout"))
+        return Promise.reject(new FirstPartyClientError("request_failed"));
       started();
       return new Promise((resolve) => {
         complete = resolve;
@@ -2279,6 +2652,66 @@ describe("FiPA client against real Better Auth endpoints", () => {
     });
     expect(f.storage.record.sessionJSON).toBeNull();
   });
+
+  it.each([false, true])(
+    "fences a protected response after logout from an isolated runtime (signed in again: %s)",
+    async (signInAgain) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      let notifyWritten!: () => void;
+      const written = new Promise<void>((resolve) => {
+        notifyWritten = resolve;
+      });
+      let allowResponse!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        allowResponse = resolve;
+      });
+      f.ports.send = async (request) => {
+        const response = await send(request);
+        if (request.url.endsWith("/sdk-resource")) {
+          notifyWritten();
+          await blocked;
+        }
+        return response;
+      };
+
+      vi.resetModules();
+      const runtime = await import("./client.ts");
+      const otherClient = runtime.createFirstPartyClientCore(f.config, f.ports);
+      const response = f.client
+        .fetch("slot", f.config.issuer + "/sdk-resource", { method: "POST" })
+        .catch((error: unknown) => error);
+      await written;
+      try {
+        expect(f.resource.calls).toBe(1);
+        await expect(otherClient.logout("slot")).resolves.toMatchObject({
+          kind: "signed-out",
+        });
+        expect(f.storage.record.sessionJSON).toBeNull();
+        if (signInAgain) {
+          const step = await otherClient.start("slot");
+          if (step.kind !== "interaction-required")
+            throw new Error("expected password interaction");
+          await expect(
+            otherClient.respond("slot", {
+              flowId: step.flowId,
+              stepId: step.step.id,
+              response: {
+                kind: "password",
+                email: f.testUser.email,
+                password: f.testUser.password,
+              },
+            }),
+          ).resolves.toMatchObject({ kind: "authenticated" });
+        }
+      } finally {
+        allowResponse();
+      }
+      await expect(response).resolves.toMatchObject({ code: "cancelled" });
+      expect(f.resource.calls).toBe(1);
+    },
+  );
 
   it("uses the iOS adapter for registration, admission, login and retained-key refresh", async () => {
     const f = await fixture({ ios: true });
@@ -2790,7 +3223,7 @@ it("production deployment denies initial development token issuance even after s
 it("a server without the development provider rejects development registration", async () => {
   const f = await fixture({ ios: true });
   await expect(
-    f.auth.api.createDeviceAttestationChallenge!({
+    f.auth.api.createDeviceAttestationChallenge({
       body: {
         provider: "development",
         applicationId: f.config.applicationId,

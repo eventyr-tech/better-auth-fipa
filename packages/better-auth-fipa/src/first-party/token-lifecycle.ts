@@ -16,6 +16,7 @@ import {
   type OAuthTokenResponse,
 } from "@better-auth/oauth-provider";
 import { APIError, createAuthMiddleware, isAPIError } from "better-auth/api";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { requireUsableCredential } from "../credential-store.js";
@@ -166,6 +167,24 @@ const refreshRequest = z.strictObject({
   refresh_token: z.string().min(1).max(16384),
   scope: z.string().max(2048).optional(),
   resource: z.union([z.string(), z.array(z.string())]).optional(),
+  refresh_attempt: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+});
+const refreshReceiptSchema = z.strictObject({
+  refreshId: z.string(),
+  attempt: z.string(),
+  requestBinding: z.string(),
+  response: z.looseObject({
+    access_token: z.string(),
+    expires_in: z.number(),
+    expires_at: z.number(),
+    token_type: z.literal("DPoP"),
+    refresh_token: z.string(),
+    scope: z.string(),
+    id_token: z.string().optional(),
+  }),
 });
 const legacyCodeRequest = codeRequest.extend({
   redirect_uri: z.string().min(1).max(2048),
@@ -223,6 +242,7 @@ export function createNativeTokenHook(
       if (!native) return;
       ctx.setHeader("Cache-Control", "no-store");
       ctx.setHeader("Pragma", "no-cache");
+      let recoverableRefresh = false;
       try {
         if (typeof body?.code === "string" && body.code.startsWith("fpl1_")) {
           const request = legacyCodeRequest.safeParse(body);
@@ -311,6 +331,7 @@ export function createNativeTokenHook(
           );
         const refresh = refreshRequest.safeParse(ctx.body);
         if (!refresh.success) throw invalidGrant();
+        recoverableRefresh = refresh.data.refresh_attempt !== undefined;
         const result = await refreshNativeTokens(
           ctx,
           options,
@@ -323,6 +344,17 @@ export function createNativeTokenHook(
       } catch (error) {
         if (isDpopProofError(error))
           throw new APIError("BAD_REQUEST", { error: error.code });
+        if (
+          recoverableRefresh &&
+          isAPIError(error) &&
+          error.body?.error === "invalid_grant"
+        ) {
+          // Older servers reject the extension parameter before checking the grant.
+          throw new APIError("BAD_REQUEST", {
+            error: "invalid_grant",
+            fipa_refresh_recovery: 1,
+          });
+        }
         if (isAPIError(error)) throw error;
         throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
       }
@@ -336,6 +368,10 @@ async function refreshNativeTokens(
   request: z.infer<typeof refreshRequest>,
   legacyPolicies: readonly LegacyClientPolicy[],
 ): Promise<OAuthTokenResponse | null> {
+  const requestBinding = JSON.stringify([
+    request.scope ?? null,
+    request.resource ?? null,
+  ]);
   const index = await ctx.context.adapter.findOne<RefreshIndex>({
     model: "firstPartyRefresh",
     where: [
@@ -364,23 +400,38 @@ async function refreshNativeTokens(
     });
     if (!current || current.expiresAt <= new Date()) throw invalidGrant();
     if (current.status === "used") {
+      if (request.refresh_attempt !== undefined) {
+        const receipt = await readRefreshReceipt(
+          tx,
+          current,
+          request.refresh_attempt,
+          requestBinding,
+        );
+        if (receipt.kind === "expired") return null;
+        if (receipt.kind === "current") {
+          const successor = await findRefreshIndex(
+            tx,
+            receipt.response.refresh_token,
+          );
+          if (
+            successor?.familyId !== family.id ||
+            successor.status !== "active" ||
+            successor.expiresAt <= new Date()
+          )
+            return null;
+          await requireCurrentProviderRefresh(tx, family, successor);
+          requireEnabledGrant(options, "refresh_token");
+          return receipt.response;
+        }
+      }
       await revokeNativeFamily(tx, family.id);
       return null;
     }
-    const providerToken = await tx.context.adapter.findOne<RefreshRow>({
-      model: "oauthRefreshToken",
-      where: [{ field: "id", value: current.providerTokenId }],
-    });
-    if (
-      !providerToken ||
-      providerToken.revoked ||
-      providerToken.expiresAt <= new Date() ||
-      providerToken.referenceId !== family.id ||
-      providerToken.clientId !== family.clientId ||
-      providerToken.userId !== family.userId ||
-      getConfirmationJkt(providerToken.confirmation) !== family.dpopJkt
-    )
-      throw invalidGrant();
+    const providerToken = await requireCurrentProviderRefresh(
+      tx,
+      family,
+      current,
+    );
     const scopes =
       request.scope === undefined
         ? providerToken.scopes
@@ -409,7 +460,7 @@ async function refreshNativeTokens(
       set: { status: "used" },
     });
     if (!consumed) throw invalidGrant();
-    return issue(
+    const response = await issue(
       tx,
       options,
       family,
@@ -420,7 +471,128 @@ async function refreshNativeTokens(
       undefined,
       legacyPolicies,
     );
+    if (request.refresh_attempt !== undefined && response.refresh_token) {
+      // Commit the encrypted response in the same database transaction as the
+      // rotation, independently of any verification cache.
+      const now = new Date();
+      await tx.context.adapter.create({
+        model: "verification",
+        data: {
+          identifier: refreshReceiptIdentifier(current.id),
+          value: await symmetricEncrypt({
+            key: tx.context.secretConfig,
+            data: JSON.stringify({
+              refreshId: current.id,
+              attempt: request.refresh_attempt,
+              requestBinding,
+              response,
+            }),
+          }),
+          createdAt: now,
+          updatedAt: now,
+          // Remember the binding until the original grant expires so a late
+          // matching retry is distinguishable from reuse of a different attempt.
+          expiresAt: current.expiresAt,
+        },
+      });
+    }
+    return response;
   });
+}
+
+function refreshReceiptIdentifier(refreshId: string) {
+  return `fipa-refresh-receipt:${refreshId}`;
+}
+
+function findRefreshIndex(ctx: GenericEndpointContext, refreshToken: string) {
+  return ctx.context.adapter.findOne<RefreshIndex>({
+    model: "firstPartyRefresh",
+    where: [
+      { field: "tokenHash", value: tokenHash(ctx, "refresh", refreshToken) },
+    ],
+  });
+}
+
+async function requireCurrentProviderRefresh(
+  ctx: GenericEndpointContext,
+  family: FirstPartyTokenFamily,
+  index: RefreshIndex,
+) {
+  const token = await ctx.context.adapter.findOne<RefreshRow>({
+    model: "oauthRefreshToken",
+    where: [{ field: "id", value: index.providerTokenId }],
+  });
+  if (
+    !token ||
+    token.revoked ||
+    token.expiresAt <= new Date() ||
+    token.referenceId !== family.id ||
+    token.clientId !== family.clientId ||
+    token.userId !== family.userId ||
+    getConfirmationJkt(token.confirmation) !== family.dpopJkt
+  )
+    throw invalidGrant();
+  return token;
+}
+
+type RefreshReceipt =
+  | { kind: "unmatched" | "expired" }
+  | {
+      kind: "current";
+      response: OAuthTokenResponse & { refresh_token: string };
+    };
+
+async function readRefreshReceipt(
+  ctx: GenericEndpointContext,
+  refresh: RefreshIndex,
+  attempt: string,
+  requestBinding: string,
+): Promise<RefreshReceipt> {
+  const record = await ctx.context.adapter.findOne<{
+    value: string;
+    expiresAt: Date;
+  }>({
+    model: "verification",
+    where: [
+      { field: "identifier", value: refreshReceiptIdentifier(refresh.id) },
+    ],
+  });
+  if (!record) return { kind: "unmatched" };
+  const decoded = await symmetricDecrypt({
+    key: ctx.context.secretConfig,
+    data: record.value,
+  });
+  const receipt = refreshReceiptSchema.parse(JSON.parse(decoded));
+  if (
+    receipt.refreshId !== refresh.id ||
+    receipt.attempt !== attempt ||
+    receipt.requestBinding !== requestBinding
+  )
+    return { kind: "unmatched" };
+  const now = Date.now();
+  const remaining = receipt.response.expires_at * 1000 - now;
+  if (remaining <= 0 || record.expiresAt.getTime() <= now)
+    return { kind: "expired" };
+  return {
+    kind: "current",
+    response: {
+      ...receipt.response,
+      id_token: receipt.response.id_token,
+      // Keep the relative lifetime positive until the absolute deadline.
+      expires_in: Math.min(
+        receipt.response.expires_in,
+        Math.ceil(remaining / 1000),
+      ),
+    },
+  };
+}
+
+function requireEnabledGrant(
+  options: NativeTokenOptions,
+  grant: "authorization_code" | "refresh_token",
+): void {
+  if (options.oauth.grantTypes && !options.oauth.grantTypes.includes(grant))
+    throw invalidGrant();
 }
 
 async function issue(
@@ -434,8 +606,7 @@ async function issue(
   nonce?: string,
   legacyPolicies: readonly LegacyClientPolicy[] = [],
 ): Promise<OAuthTokenResponse> {
-  if (options.oauth.grantTypes && !options.oauth.grantTypes.includes(grantType))
-    throw invalidGrant();
+  requireEnabledGrant(options, grantType);
   checkPolicy(options, family, scopes, resources, legacyPolicies);
   // The public minting API calls ctx.json. Keep that return as data inside the
   // transaction; the outer middleware serializes only after commit.
@@ -591,6 +762,50 @@ export async function requireLegacyAccess(
   );
 }
 
+export type ResourceVerificationFailure = {
+  profile: typeof FIRST_PARTY_PROFILE | "legacy-v1";
+  stage:
+    | "authorization_header"
+    | "access_token_index"
+    | "token_family"
+    | "credential"
+    | "resource_policy"
+    | "oauth_provider"
+    | "token_binding"
+    | "request_proof";
+  reason:
+    | "rejected"
+    | "operational_failure"
+    | "invalid_request_proof"
+    | "proof_missing"
+    | "proof_replayed"
+    | "proof_stale"
+    | "proof_url_mismatch"
+    | "proof_method_mismatch"
+    | "proof_token_mismatch"
+    | "proof_key_mismatch";
+};
+
+function resourceFailureReason(
+  error: unknown,
+): ResourceVerificationFailure["reason"] {
+  if (!isDpopProofError(error)) {
+    return isAPIError(error) ? "rejected" : "operational_failure";
+  }
+  const message = error.message;
+  if (message.includes("bounded DPoP proof is required"))
+    return "proof_missing";
+  if (message.includes("jti has already been used")) return "proof_replayed";
+  if (message.includes("iat is outside the accepted window"))
+    return "proof_stale";
+  if (message.includes("htu does not match")) return "proof_url_mismatch";
+  if (message.includes("htm does not match")) return "proof_method_mismatch";
+  if (message.includes("ath does not match")) return "proof_token_mismatch";
+  if (message.includes("key does not match the bound token"))
+    return "proof_key_mismatch";
+  return "invalid_request_proof";
+}
+
 interface AccessRequest {
   headers: Headers;
   method: string;
@@ -606,16 +821,19 @@ async function requireProfileAccess(
   profile: typeof FIRST_PARTY_PROFILE | "legacy-v1",
   legacyPolicies: readonly LegacyClientPolicy[],
 ) {
+  let stage: ResourceVerificationFailure["stage"] = "authorization_header";
   try {
     const authorization = input.headers.get("authorization");
     if (!authorization || !/^DPoP [^\s]+$/i.test(authorization))
       throw invalidGrant();
     const token = authorization.slice(5);
+    stage = "access_token_index";
     const index = await ctx.context.adapter.findOne<AccessIndex>({
       model: "firstPartyAccess",
       where: [{ field: "tokenHash", value: tokenHash(ctx, "access", token) }],
     });
     if (!index || index.expiresAt <= new Date()) throw invalidGrant();
+    stage = "token_family";
     const family = await activeFamily(
       ctx,
       options,
@@ -623,16 +841,20 @@ async function requireProfileAccess(
       legacyPolicies,
     );
     if (family.assurance.profile !== profile) throw invalidGrant();
+    stage = "credential";
     await checkCredential(ctx, family);
+    stage = "resource_policy";
     if (
       input.scopes.some((scope) => !index.scopes.includes(scope)) ||
       (input.resource && !index.resources.includes(input.resource))
     )
       throw invalidGrant();
+    stage = "oauth_provider";
     const payload = await getFirstPartyOAuthApi(
       ctx,
       options.oauth,
     ).requireActiveAccessToken(token, family.clientId);
+    stage = "token_binding";
     const confirmation = z.object({ jkt: z.string() }).safeParse(payload.cnf);
     const audiences =
       typeof payload.aud === "string" ? [payload.aud] : payload.aud;
@@ -645,6 +867,7 @@ async function requireProfileAccess(
         (!Array.isArray(audiences) || !audiences.includes(input.resource)))
     )
       throw invalidGrant();
+    stage = "request_proof";
     await verifyFirstPartyDpop({
       headers: input.headers,
       method: input.method,
@@ -660,12 +883,21 @@ async function requireProfileAccess(
       scopes: index.scopes,
       assurance: family.assurance,
     };
-  } catch {
-    throw new APIError(
+  } catch (error) {
+    const rejection = new APIError(
       "UNAUTHORIZED",
       { error: "invalid_token" },
       { "www-authenticate": 'DPoP error="invalid_token"' },
     );
+    // Hosts can log this bounded diagnostic. The HTTP response stays generic.
+    Object.defineProperty(rejection, "resourceVerificationFailure", {
+      value: {
+        profile,
+        stage,
+        reason: resourceFailureReason(error),
+      } satisfies ResourceVerificationFailure,
+    });
+    throw rejection;
   }
 }
 

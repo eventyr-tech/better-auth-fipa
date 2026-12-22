@@ -69,7 +69,6 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/docs/**",
-        "$TURBO_ROOT$/patches/**",
         "$TURBO_ROOT$/scripts/sync-server-docs.mjs"
       ],
       "outputs": ["dist/**", "docs/**"]

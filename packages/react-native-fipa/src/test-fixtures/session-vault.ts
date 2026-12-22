@@ -8,6 +8,7 @@ const random = () => randomBytes(32).toString("base64url");
 export function createMemorySessionVault() {
   const record = {
     generation: 0,
+    sessionEpoch: 0,
     lease: null as string | null,
     identityJSON: null as string | null,
     sessionJSON: null as string | null,
@@ -23,6 +24,8 @@ export function createMemorySessionVault() {
   };
   const invalidate = (recover = false) => {
     record.sessionJSON = recover ? record.recoverySessionJSON : null;
+    if (record.sessionJSON === null)
+      record.sessionEpoch = record.generation + 1;
     record.recoverySessionJSON = record.sessionJSON;
     record.rollbackSessionJSON = null;
     record.hasInteraction = false;
@@ -38,6 +41,7 @@ export function createMemorySessionVault() {
     },
     clearSession: (_namespace, _slot, id, generation) => {
       owned(id, generation);
+      record.sessionEpoch = generation + 1;
       record.sessionJSON = null;
       record.recoverySessionJSON = null;
       record.rollbackSessionJSON = null;
@@ -66,6 +70,10 @@ export function createMemorySessionVault() {
         recoveryRequired: false,
       });
     },
+    isSessionCurrent: (_namespace, _slot, _accessibility, sessionEpoch) =>
+      Promise.resolve(
+        record.sessionJSON !== null && record.sessionEpoch === sessionEpoch,
+      ),
     commit: (
       _namespace,
       _slot,
@@ -81,6 +89,8 @@ export function createMemorySessionVault() {
         return Promise.reject(
           new FirstPartyClientError("vault_storage_failed"),
         );
+      if (record.sessionJSON !== null && sessionJSON === null)
+        record.sessionEpoch = generation + 1;
       Object.assign(record, {
         rollbackSessionJSON: record.preserveSession
           ? record.recoverySessionJSON

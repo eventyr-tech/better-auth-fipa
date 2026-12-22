@@ -7,7 +7,6 @@ import { createAndroidFirstPartyClient } from "./android-client.ts";
 import { createMemorySessionVaultCollection } from "../test-fixtures/session-vault.ts";
 import { createHash, randomBytes, randomUUID, sign } from "node:crypto";
 import { oauthProvider } from "@better-auth/oauth-provider";
-import type { BetterAuthPlugin } from "better-auth";
 import { getTestInstance } from "better-auth/test";
 import { twoFactor } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
@@ -119,12 +118,7 @@ async function nativeFixture() {
             },
           },
         }),
-        {
-          ...oauth,
-          endpoints: oauth.endpoints as unknown as NonNullable<
-            BetterAuthPlugin["endpoints"]
-          >,
-        },
+        oauth,
         createNativeFirstPartyPlugin(nativeOptions),
         {
           id: "android-sdk-resource",

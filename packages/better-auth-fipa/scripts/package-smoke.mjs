@@ -12,6 +12,9 @@ import { execPath } from "node:process";
 import { fileURLToPath } from "node:url";
 
 const repository = dirname(dirname(fileURLToPath(import.meta.url)));
+const manifest = JSON.parse(
+  readFileSync(join(repository, "package.json"), "utf8"),
+);
 const temporaryDirectory = mkdtempSync(join(tmpdir(), "better-auth-fipa-"));
 
 try {
@@ -61,7 +64,7 @@ try {
   );
 
   // The legacy root/client entries above must work without the optional peer.
-  // The FiPA entry explicitly opts into the OAuth provider runtime.
+  // Test the FiPA entry with the matching Better Auth peer versions used by CI.
   execFileSync(
     "npm",
     [
@@ -69,7 +72,9 @@ try {
       "--ignore-scripts",
       "--no-audit",
       "--no-fund",
-      "@better-auth/oauth-provider@1.7.5",
+      `better-auth@${manifest.devDependencies["better-auth"]}`,
+      `@better-auth/core@${manifest.dependencies["@better-auth/core"]}`,
+      `@better-auth/oauth-provider@${manifest.devDependencies["@better-auth/oauth-provider"]}`,
     ],
     { cwd: consumer, stdio: "pipe" },
   );

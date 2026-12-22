@@ -85,6 +85,34 @@ class EncryptedVaultStorageTest {
     }
 
     @Test
+    fun resourceResponseEpochSurvivesRefreshButNotSignOutAndAnotherLogin() {
+        val instance = vault()
+        val otherRuntime = vault()
+        val namespace = "issuer|client"
+        val policy = "when-unlocked"
+
+        commit(instance, acquire(instance))
+        val refresh = acquire(instance)
+        val epoch = refresh.sessionEpoch.toDouble()
+        fun current(expected: Double) = otherRuntime.isSessionCurrent(namespace, "slot", policy, expected)
+
+        failReplace = true
+        assertTrue(current(epoch))
+        failReplace = false
+        commit(instance, refresh)
+        assertTrue(current(epoch))
+
+        val signOut = acquire(otherRuntime)
+        otherRuntime.clearSession(namespace, "slot", signOut.leaseId, signOut.generation.toDouble())
+        assertFalse(current(epoch))
+        otherRuntime.release(namespace, "slot", signOut.leaseId, signOut.generation.toDouble())
+        commit(otherRuntime, acquire(otherRuntime))
+        val nextSession = acquire(instance)
+        assertFalse(current(epoch))
+        assertTrue(current(nextSession.sessionEpoch.toDouble()))
+    }
+
+    @Test
     fun separatesRealProcessesWithTheOnDiskLock() {
         val classes =
             listOf(

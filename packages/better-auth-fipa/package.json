@@ -73,8 +73,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "peerDependencies": {
-    "@better-auth/oauth-provider": ">=1.7.5 <1.8.0",
-    "better-auth": ">=1.7.5 <1.8.0"
+    "@better-auth/oauth-provider": ">=1.7.16 <1.8.0",
+    "better-auth": ">=1.7.16 <1.8.0"
   },
   "peerDependenciesMeta": {
     "@better-auth/oauth-provider": {
@@ -82,16 +82,16 @@
     }
   },
   "devDependencies": {
-    "auth": "1.7.5",
+    "auth": "1.7.16",
     "drizzle-orm": "0.45.2",
     "drizzle-kit": "0.31.10",
     "@arethetypeswrong/cli": "^0.18.5",
-    "@better-auth/oauth-provider": "1.7.5",
+    "@better-auth/oauth-provider": "1.7.16",
     "@eslint/js": "^9.39.2",
     "@types/node": "^24.10.1",
     "@types/pg": "^8.20.0",
-    "@vitest/coverage-v8": "4.1.11",
-    "better-auth": "1.7.5",
+    "@vitest/coverage-v8": "4.1.12",
+    "better-auth": "1.7.16",
     "eslint": "^9.39.2",
     "kysely": "0.28.17",
     "pg": "^8.22.0",
@@ -99,14 +99,14 @@
     "publint": "^0.3.21",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.56.1",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
-    "@better-auth/core": "1.7.5",
+    "@better-auth/core": "1.7.16",
     "@peculiar/x509": "2.0.0",
-    "better-call": "1.4.0",
+    "better-call": "1.4.5",
     "cbor": "10.0.12",
     "reflect-metadata": "0.2.2",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   }
 }

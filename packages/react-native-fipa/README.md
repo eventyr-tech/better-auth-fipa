@@ -113,10 +113,21 @@ iOS-only helpers. See the repository migration design before integrating an
 existing app.
 
 Handle `FirstPartyClientError.code` in the host UI without logging credentials
-or raw native errors. Both platforms use foreground when-unlocked storage and
-have no consumer storage/crypto/fetch replacement hooks. Configure resources and
-callback URIs consistently with the server. See the example app for the complete
-UI handling.
+or raw native errors. A failed token exchange can include `httpStatus` and
+`requestId` for correlation with the issuer's `X-Request-Id` logs. An iOS
+Keychain failure can include `keychainFailure` with an `operation` of `read`,
+`update`, or `add` and the numeric Apple `OSStatus` as `status`. These fields
+are optional diagnostic data. Both platforms use foreground when-unlocked
+storage and have no consumer storage/crypto/fetch replacement hooks. Configure
+resources and callback URIs consistently with the server. See the example app
+for the complete UI handling.
+
+Enable `retryableRefresh: true` after deploying an issuer that supports it. The
+SDK persists the refresh attempt before sending it, so a temporary token
+endpoint failure leaves a session eligible for retry after backoff or app
+relaunch. Disabling the setting stops creation of new attempts while existing
+attempts can still recover. The issuer checks the existing grant and device
+proof before returning a committed result.
 
 ## Android configuration
 

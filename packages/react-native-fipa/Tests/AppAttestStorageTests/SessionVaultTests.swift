@@ -77,6 +77,37 @@ final class SessionVaultTests: XCTestCase {
     try instance.cancelInteraction(namespace: "https://issuer.example/auth|native", slot: "account-a", accessibility: .whenUnlocked)
   }
 
+  func testResponseEpochSurvivesRefreshButNotSignOutAndAnotherLogin() throws {
+    let instance = vault()
+    let otherRuntime = vault()
+    let namespace = "https://issuer.example/auth|native"
+    let slot = "account-a"
+    try seedRecoverable(instance)
+
+    let refresh = try acquire(instance)
+    let epoch = Double(refresh.sessionEpoch)
+    func current(_ expected: Double) throws -> Bool {
+      try otherRuntime.isSessionCurrent(namespace: namespace, slot: slot,
+        accessibility: .whenUnlocked, sessionEpoch: expected)
+    }
+    storage.writeError = .storage
+    XCTAssertTrue(try current(epoch))
+    storage.writeError = nil
+    _ = try commit(instance, refresh)
+    XCTAssertTrue(try current(epoch))
+
+    let signOut = try acquire(otherRuntime)
+    try otherRuntime.clearSession(namespace: namespace, slot: slot, leaseId: signOut.leaseId,
+      generation: Double(signOut.generation))
+    XCTAssertFalse(try current(epoch))
+    _ = try otherRuntime.commit(namespace: namespace, slot: slot, leaseId: signOut.leaseId,
+      generation: Double(signOut.generation), identityJSON: identity, sessionJSON: nil)
+    _ = try commit(otherRuntime, acquire(otherRuntime))
+    let nextSession = try acquire(instance)
+    XCTAssertFalse(try current(epoch))
+    XCTAssertTrue(try current(Double(nextSession.sessionEpoch)))
+  }
+
   func testInteractionFailureAndExpiredLeaseRecoverIndependentSession() throws {
     for expired in [false, true] {
       storage = VaultTestStorage()

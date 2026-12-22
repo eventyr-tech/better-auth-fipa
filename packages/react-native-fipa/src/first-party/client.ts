@@ -28,6 +28,7 @@ import {
 
 const PROFILE = "device-attestation-fipa-v1";
 const capability = z.string().min(1).max(16384);
+let tokenRequestSequence = 0;
 export type ConfirmedAccount = z.infer<typeof accountSchema>;
 const bindingSchema = z.strictObject({
   profile: z.literal(PROFILE),
@@ -64,6 +65,12 @@ const activeSchema = z.strictObject({
   phase: z.literal("active"),
   authSession: capability,
   refreshToken: capability.nullable(),
+  refreshAttempt: z
+    .strictObject({
+      id: digest,
+      retryAt: z.number().int().positive().optional(),
+    })
+    .optional(),
   scopes: z.array(identifier),
   detachedInteraction: z.literal(true).optional(),
   account: accountSchema,
@@ -186,7 +193,8 @@ export interface FirstPartyClientPorts {
     ): Promise<string>;
   };
   /** Must reject redirects before forwarding credentials, omit cookies/cache, bound response bytes,
-   * verify TLS, and honor abort. React Native global fetch is NOT assumed to meet this contract. */
+   * verify TLS, and honor abort. Run beforeDispatch after async preparation, immediately before
+   * starting the native request. React Native global fetch is NOT assumed to meet this contract. */
   send(
     this: void,
     request: {
@@ -196,6 +204,7 @@ export interface FirstPartyClientPorts {
       body: string | null;
       signal: AbortSignal;
       maximumResponseBytes: number;
+      beforeDispatch?: () => Promise<void>;
     },
   ): Promise<{
     url: string;
@@ -216,6 +225,8 @@ export interface FirstPartyClientConfiguration {
   accessibility?: "when-unlocked" | "after-first-unlock";
   /** Development only: allow HTTP on localhost, valid .localhost names and loopback literals. Defaults to false. */
   allowInsecureLoopback?: boolean;
+  /** Allow new recoverable attempts after deploying a supporting issuer. */
+  retryableRefresh?: boolean;
   browser?: { redirectUri: string };
 }
 
@@ -242,6 +253,23 @@ export interface AccountSlot {
   hasInteraction: boolean;
   keysRemoved: boolean;
 }
+
+type CachedResourceAccess = {
+  token: string;
+  expiresAt: number;
+  refreshToken: string | null;
+  authSession: string;
+};
+
+// No access token is persisted or shared across runtimes.
+const resourceRuntimes = new Map<string, Map<string, CachedResourceAccess>>();
+const resourceCancellationStates = new Map<
+  string,
+  {
+    epochs: Map<string, object>;
+    pending: Map<string, Set<AbortController>>;
+  }
+>();
 
 /** Internal FiPA state machine. Keys/transport/default native entry and catalog are separate gates. */
 export function createFirstPartyClientCore(
@@ -360,7 +388,7 @@ export function createFirstPartyClientCore(
       result: T;
     }>,
     signal?: AbortSignal,
-    preserveSession = false,
+    preserveSession: boolean | "refresh" = false,
   ): Promise<T> {
     let issued: IssuedCandidate | undefined;
     try {
@@ -389,10 +417,10 @@ export function createFirstPartyClientCore(
           }
         },
         signal,
-        { preserveSession },
+        { preserveSession: Boolean(preserveSession) },
       );
     } catch (error) {
-      if (!issued) throw error;
+      if (!issued || preserveSession === "refresh") throw error;
       const safe =
         error instanceof FirstPartyClientError
           ? error
@@ -405,21 +433,32 @@ export function createFirstPartyClientCore(
         safe.code,
         safe.cleanup,
         confirmed ? "confirmed" : "unconfirmed",
+        safe,
       );
     }
   }
   // Access tokens are never serialized to the vault. Match the persisted refresh
   // capability before reuse so another runtime's rotation invalidates this cache.
-  const access = new Map<
-    string,
-    {
-      token: string;
-      expiresAt: number;
-      refreshToken: string | null;
-      authSession: string;
-    }
-  >();
-  const cancellations = new Map<string, object>();
+  const storageNamespace = firstPartyStorageNamespace(config);
+  const cacheKey = JSON.stringify([storageNamespace, scopes, resources]);
+  const access =
+    resourceRuntimes.get(cacheKey) ?? new Map<string, CachedResourceAccess>();
+  resourceRuntimes.set(cacheKey, access);
+  // Termination fences the account even if a second client requests a
+  // different set of scopes or resources with the same saved credential.
+  const resourceCancellation = resourceCancellationStates.get(
+    storageNamespace,
+  ) ?? {
+    epochs: new Map<string, object>(),
+    pending: new Map<string, Set<AbortController>>(),
+  };
+  resourceCancellationStates.set(storageNamespace, resourceCancellation);
+  const { epochs: cancellations, pending: pendingResources } =
+    resourceCancellation;
+  function cancelResourceRequests(slot: string) {
+    cancellations.set(slot, {});
+    for (const request of pendingResources.get(slot) ?? []) request.abort();
+  }
   const browsers = new Map<string, AbortController>();
   const ensureCurrent = (
     slot: string,
@@ -489,8 +528,12 @@ export function createFirstPartyClientCore(
   async function signedRequest(
     tx: Pick<SlotTransaction, "checkpoint" | "signal">,
     identity: NativeIdentity,
-    request: Omit<Parameters<FirstPartyClientPorts["send"]>[0], "signal">,
+    request: Omit<
+      Parameters<FirstPartyClientPorts["send"]>[0],
+      "signal" | "beforeDispatch"
+    >,
     accessToken?: string,
+    beforeDispatch?: () => Promise<void>,
   ) {
     // Request-local state prevents nonce reuse across issuers/resources/accounts.
     let nonce: string | undefined;
@@ -508,6 +551,7 @@ export function createFirstPartyClientCore(
         ...request,
         signal: tx.signal,
         headers: { ...request.headers, DPoP: proof },
+        ...(beforeDispatch ? { beforeDispatch } : {}),
       });
       validateResponse(response, request.url, request.maximumResponseBytes);
       nonce = rejectedDpopNonce(response, accessToken !== undefined);
@@ -523,28 +567,56 @@ export function createFirstPartyClientCore(
     parameters: URLSearchParams,
   ) {
     const url = `${issuer}${path}`;
+    const tokenExchange = path === "/oauth2/token";
+    // This identifier correlates diagnostics only and carries no auth state.
+    const requestId = tokenExchange
+      ? `fipa-${Date.now().toString(36)}-${(++tokenRequestSequence).toString(36)}-${Math.random().toString(36).slice(2, 12).padEnd(10, "0")}`
+      : undefined;
     const response = await signedRequest(tx, identity, {
       url,
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
+        ...(requestId ? { "X-Request-Id": requestId } : {}),
       },
       body: parameters.toString(),
       maximumResponseBytes: 65536,
     });
-    const body = jsonResponse(response.body);
-    const retry = Object.entries(response.headers ?? {}).find(
-      ([name]) => name.toLowerCase() === "retry-after",
-    )?.[1];
-    const seconds = retry && /^\d{1,5}$/.test(retry) ? Number(retry) : 0;
+    const responseHeaders = new Headers(response.headers);
+    const retry =
+      responseHeaders.get("retry-after") ??
+      responseHeaders.get("x-retry-after");
+    const now = Date.now();
+    const requestedRetry =
+      retry && /^\d{1,5}$/.test(retry)
+        ? now + Number(retry) * 1000
+        : Date.parse(retry ?? "");
+    const retryAt =
+      requestedRetry > now && requestedRetry <= now + 86400 * 1000
+        ? requestedRetry
+        : undefined;
+    const { status } = response;
+    if (tokenExchange && (status === 429 || status >= 500)) {
+      throw new FirstPartyClientError("request_failed", undefined, undefined, {
+        httpStatus: status,
+        requestId,
+        retryAt,
+      });
+    }
+    let body: unknown;
+    try {
+      body = jsonResponse(response.body);
+    } catch (error) {
+      // Gateways may return HTML or an empty body. The token error still
+      // carries the HTTP status and the request ID sent to the gateway.
+      if (!tokenExchange || status === 200) throw error;
+    }
     return {
-      status: response.status,
+      status,
+      requestId,
       body,
-      retryAt:
-        seconds > 0 && seconds <= 86400
-          ? Date.now() + seconds * 1000
-          : undefined,
+      retryAt,
     };
   }
   async function tokens(
@@ -554,8 +626,29 @@ export function createFirstPartyClientCore(
     authSession: string,
   ) {
     const response = await post(tx, identity, "/oauth2/token", form);
-    if (response.status !== 200)
-      throw new FirstPartyClientError("reauthentication_required");
+    if (response.status !== 200) {
+      const grant = z
+        .object({
+          error: z.literal("invalid_grant"),
+          fipa_refresh_recovery: z.literal(1).optional(),
+        })
+        .safeParse(response.body);
+      const rejectedGrant =
+        (response.status === 400 || response.status === 401) &&
+        grant.success &&
+        (!form.has("refresh_attempt") ||
+          grant.data.fipa_refresh_recovery === 1);
+      throw new FirstPartyClientError(
+        rejectedGrant ? "reauthentication_required" : "request_failed",
+        undefined,
+        undefined,
+        {
+          httpStatus: response.status,
+          requestId: response.requestId,
+          retryAt: response.retryAt,
+        },
+      );
+    }
     const parsed = z
       .object({
         token_type: z.literal("DPoP"),
@@ -736,6 +829,7 @@ export function createFirstPartyClientCore(
     tx: SlotTransaction,
     identity: NativeIdentity,
     session: Active,
+    attempt?: string,
   ) {
     if (!session.refreshToken)
       throw new FirstPartyClientError("reauthentication_required");
@@ -746,6 +840,7 @@ export function createFirstPartyClientCore(
         grant_type: "refresh_token",
         client_id: config.clientId,
         refresh_token: session.refreshToken,
+        ...(attempt === undefined ? {} : { refresh_attempt: attempt }),
       }),
       session.authSession,
     );
@@ -753,6 +848,94 @@ export function createFirstPartyClientCore(
       throw new FirstPartyClientError("invalid_response");
     if (session.detachedInteraction) next.session.detachedInteraction = true;
     return next;
+  }
+
+  async function prepareRefresh(slot: string, signal?: AbortSignal) {
+    return run<string | undefined>(
+      slot,
+      async (tx) => {
+        const { identity, session } = read(tx);
+        const active = activeSession(session);
+        // Rollback stops new attempts. An existing attempt may already have
+        // rotated its grant and must be recovered with its original ID.
+        if (
+          !config.retryableRefresh ||
+          !identity ||
+          !session ||
+          !active?.refreshToken ||
+          active.refreshAttempt
+        ) {
+          tx.readOnly("release");
+          return { identity, session, result: active?.refreshAttempt?.id };
+        }
+        const { id } = await ports.crypto.transaction();
+        return {
+          identity,
+          session: replaceActive(session, {
+            ...active,
+            refreshAttempt: { id },
+          }),
+          result: id,
+        };
+      },
+      signal,
+      true,
+    );
+  }
+
+  type RefreshOutcome =
+    Awaited<ReturnType<typeof refresh>> | FirstPartyClientError;
+  async function refreshSavedSession(
+    tx: SlotTransaction,
+    identity: NativeIdentity,
+    session: Session,
+    attempt: string | undefined,
+  ) {
+    const active = activeSession(session);
+    if (!active) throw new FirstPartyClientError("reauthentication_required");
+    if (active.refreshAttempt?.id !== attempt) {
+      // A concurrent operation changed the session after preparation.
+      tx.readOnly();
+      throw new FirstPartyClientError("request_failed");
+    }
+    const backoff = active.refreshAttempt?.retryAt;
+    if (attempt && backoff && backoff > Date.now()) {
+      tx.readOnly();
+      return {
+        identity,
+        session,
+        result: new FirstPartyClientError(
+          "request_failed",
+          undefined,
+          undefined,
+          { retryAt: backoff },
+        ),
+      };
+    }
+    try {
+      const next = await refresh(tx, identity, active, attempt);
+      return {
+        identity,
+        session: replaceActive(session, next.session),
+        result: next,
+      };
+    } catch (error) {
+      if (!attempt || !(error instanceof FirstPartyClientError)) throw error;
+      if (error.code === "reauthentication_required") {
+        await tx.clearSession();
+        throw error;
+      }
+      // Other failures leave the journaled attempt recoverable.
+      if (error.retryAt === undefined) throw error;
+      return {
+        identity,
+        session: replaceActive(session, {
+          ...active,
+          refreshAttempt: { id: attempt, retryAt: error.retryAt },
+        }),
+        result: error,
+      };
+    }
   }
   function resourceRequest(url: string, input: ResourceRequest) {
     try {
@@ -832,6 +1015,7 @@ export function createFirstPartyClientCore(
     identity: NativeIdentity,
     token: string,
     request: ReturnType<typeof resourceRequest>,
+    beforeDispatch?: () => Promise<void>,
   ): Promise<ResourceResponse> {
     const response = await signedRequest(
       tx,
@@ -844,6 +1028,7 @@ export function createFirstPartyClientCore(
         },
       },
       token,
+      beforeDispatch,
     );
     return { ...response, headers: response.headers ?? {} };
   }
@@ -858,7 +1043,7 @@ export function createFirstPartyClientCore(
     signal?: AbortSignal,
   ): Promise<TerminationResult> {
     browsers.get(slot)?.abort();
-    cancellations.set(slot, {});
+    cancelResourceRequests(slot);
     const cached = access.get(slot);
     access.delete(slot);
     const unconfirmed: TerminationResult = {
@@ -917,7 +1102,14 @@ export function createFirstPartyClientCore(
               cached.refreshToken === active.refreshToken &&
               cached.authSession === active.authSession
                 ? cached.token
-                : (await refresh(tx, identity, active)).token.token;
+                : (
+                    await refresh(
+                      tx,
+                      identity,
+                      active,
+                      active.refreshAttempt?.id,
+                    )
+                  ).token.token;
             const request = resourceRequest(`${issuer}/first-party/${action}`, {
               method: "POST",
               body: "{}",
@@ -972,6 +1164,131 @@ export function createFirstPartyClientCore(
       throw error;
     }
   }
+  /** Bounded text transport. The consumer owns application-level retries. */
+  async function prepareFetch(
+    slot: string,
+    url: string,
+    input: ResourceRequest = {},
+  ): Promise<() => Promise<ResourceResponse>> {
+    // Validate before taking a lease so bad application input cannot sign out a valid account.
+    const request = resourceRequest(url, input);
+    const version = cancellations.get(slot);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      ensureCurrent(slot, version, input.signal);
+      type Result =
+        | { kind: "refresh-required" }
+        | {
+            kind: "snapshot";
+            identity: NativeIdentity;
+            token: string;
+            sessionEpoch: number;
+          };
+      const result = await run<Result>(
+        slot,
+        async (tx) => {
+          // Only read a consistent credential snapshot here. This lease
+          // releases before resource signing or network I/O begins.
+          tx.readOnly();
+          const { identity, session } = await requireIdentity(tx);
+          const active = activeSession(session);
+          if (!active || !session)
+            throw new FirstPartyClientError("reauthentication_required");
+          const cached = cachedAccess(slot, active);
+          if (!cached) {
+            return { identity, session, result: { kind: "refresh-required" } };
+          }
+          return {
+            identity,
+            session,
+            result: {
+              kind: "snapshot",
+              identity,
+              token: cached.token,
+              sessionEpoch: tx.sessionEpoch,
+            },
+          };
+        },
+        input.signal,
+        true,
+      );
+      ensureCurrent(slot, version, input.signal);
+      if (result.kind === "refresh-required") {
+        const attempt = await prepareRefresh(slot, input.signal);
+        ensureCurrent(slot, version, input.signal);
+        const outcome = await run<RefreshOutcome>(
+          slot,
+          async (tx) => {
+            const { identity, session } = await requireIdentity(tx);
+            if (!session)
+              throw new FirstPartyClientError("reauthentication_required");
+            return refreshSavedSession(tx, identity, session, attempt);
+          },
+          input.signal,
+          attempt ? "refresh" : false,
+        );
+        ensureCurrent(slot, version, input.signal);
+        if (outcome instanceof FirstPartyClientError) throw outcome;
+        access.set(slot, outcome.token);
+        continue;
+      }
+      // The durable read/refresh has committed and released its lease. Signing
+      // and HTTP use an immutable snapshot and cannot write credentials back.
+      return async () => {
+        ensureCurrent(slot, version, input.signal);
+        const controller = new AbortController();
+        const pending =
+          pendingResources.get(slot) ?? new Set<AbortController>();
+        pending.add(controller);
+        pendingResources.set(slot, pending);
+        const abort = () => controller.abort();
+        input.signal?.addEventListener("abort", abort, { once: true });
+        let rejectCancellation!: () => void;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+          rejectCancellation = () =>
+            reject(new FirstPartyClientError("cancelled"));
+          controller.signal.addEventListener("abort", rejectCancellation, {
+            once: true,
+          });
+        });
+        const checkpoint = () => {
+          ensureCurrent(slot, version, controller.signal);
+          return Promise.resolve();
+        };
+        const checkSession = async () => {
+          await checkpoint();
+          // Another runtime can sign out without notifying this one. The vault
+          // check works even while another operation holds a lease.
+          await coordinator.assertSessionCurrent(slot, result.sessionEpoch);
+          await checkpoint();
+        };
+        try {
+          const response = protectedRequest(
+            { checkpoint, signal: controller.signal },
+            result.identity,
+            result.token,
+            request,
+            checkSession,
+          ).then(async (received) => {
+            await checkSession();
+            return received;
+          });
+          // Keep local cancellation prompt even if the bridge stops responding.
+          return await Promise.race([response, cancelled]);
+        } catch (error) {
+          throw error instanceof FirstPartyClientError
+            ? error
+            : new FirstPartyClientError("request_failed");
+        } finally {
+          controller.signal.removeEventListener("abort", rejectCancellation);
+          input.signal?.removeEventListener("abort", abort);
+          pending.delete(controller);
+          if (pending.size === 0) pendingResources.delete(slot);
+        }
+      };
+    }
+    throw new FirstPartyClientError("vault_busy");
+  }
+
   return {
     readIdentity(slot: string): Promise<NativeIdentity | null> {
       return run(
@@ -1056,7 +1373,7 @@ export function createFirstPartyClientCore(
      * its keys, and cannot transfer authority to the catalog's replacement. */
     async beginRecovery(slot: string, allowEmptyImport = false): Promise<void> {
       browsers.get(slot)?.abort();
-      cancellations.set(slot, {});
+      cancelResourceRequests(slot);
       access.delete(slot);
       await coordinator.invalidate(slot);
       await run(slot, (tx) => {
@@ -1372,7 +1689,9 @@ export function createFirstPartyClientCore(
     async restore(slot: string, signal?: AbortSignal): Promise<ClientState> {
       const version = cancellations.get(slot);
       access.delete(slot);
-      const outcome = await run<Outcome | null>(
+      const attempt = await prepareRefresh(slot, signal);
+      ensureCurrent(slot, version, signal);
+      const outcome = await run<Outcome | FirstPartyClientError | null>(
         slot,
         async (tx) => {
           const { identity, session } = await requireIdentity(tx);
@@ -1381,92 +1700,27 @@ export function createFirstPartyClientCore(
             tx.readOnly();
             return { identity, session, result: { session, token: undefined } };
           }
-          const next = await refresh(tx, identity, session);
-          return { identity, session: next.session, result: next };
+          return refreshSavedSession(tx, identity, session, attempt);
         },
         signal,
+        attempt ? "refresh" : false,
       );
       ensureCurrent(slot, version, signal);
+      if (outcome instanceof FirstPartyClientError) throw outcome;
       return outcome ? finish(slot, outcome) : state(slot, null);
     },
-    /** Bounded text transport. The consumer owns application-level retries. */
+    prepareFetch,
     async fetch(
       slot: string,
       url: string,
       input: ResourceRequest = {},
     ): Promise<ResourceResponse> {
-      // Validate before taking a lease so bad application input cannot sign out a valid account.
-      const request = resourceRequest(url, input);
-      const version = cancellations.get(slot);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        ensureCurrent(slot, version, input.signal);
-        type Result =
-          | { kind: "refreshed"; token: NonNullable<Outcome["token"]> }
-          | { kind: "response"; response: ResourceResponse }
-          | { kind: "error"; error: FirstPartyClientError };
-        const result = await run<Result>(
-          slot,
-          async (tx) => {
-            const { identity, session } = await requireIdentity(tx);
-            const active = activeSession(session);
-            if (!active || !session)
-              throw new FirstPartyClientError("reauthentication_required");
-            const cached = cachedAccess(slot, active);
-            if (!cached) {
-              const next = await refresh(tx, identity, active);
-              return {
-                identity,
-                session: replaceActive(session, next.session),
-                result: { kind: "refreshed", token: next.token },
-              };
-            }
-            try {
-              tx.readOnly();
-              const response = await protectedRequest(
-                tx,
-                identity,
-                cached.token,
-                request,
-              );
-              return {
-                identity,
-                session,
-                result: { kind: "response", response },
-              };
-            } catch (error) {
-              // A failed business request does not make an already committed refresh
-              // uncertain. Persist the unchanged session, then surface a safe error.
-              return {
-                identity,
-                session,
-                result: {
-                  kind: "error",
-                  error:
-                    error instanceof FirstPartyClientError
-                      ? error
-                      : new FirstPartyClientError("request_failed"),
-                },
-              };
-            }
-          },
-          input.signal,
-        );
-        ensureCurrent(slot, version, input.signal);
-        if (result.kind === "refreshed") {
-          // Commit rotation before any application side effect. A second runtime
-          // may rotate again; recheck its durable session before using this cache.
-          access.set(slot, result.token);
-          continue;
-        }
-        if (result.kind === "error") throw result.error;
-        return result.response;
-      }
-      throw new FirstPartyClientError("vault_busy");
+      return (await prepareFetch(slot, url, input))();
     },
     /** Cancel an interaction, preserving independently committed access. */
     async cancel(slot: string): Promise<ClientState> {
       browsers.get(slot)?.abort();
-      cancellations.set(slot, {});
+      cancelResourceRequests(slot);
       access.delete(slot);
       const cancelled = await coordinator.cancelInteraction(slot);
       const prior = pendingSchema.safeParse(cancelled.session);

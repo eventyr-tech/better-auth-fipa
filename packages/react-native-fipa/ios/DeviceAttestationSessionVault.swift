@@ -18,9 +18,20 @@ class DeviceAttestationSessionVault: NSObject {
       guard let policy = VaultAccessibility(rawValue: accessibility) else { throw SessionVaultError.invalidInput }
       let snapshot = try vault.acquire(namespace: namespace, slot: slotId, accessibility: policy, leaseMilliseconds: leaseMilliseconds, preserveSession: preserveSession)
       return ["leaseId": snapshot.leaseId, "generation": NSNumber(value: snapshot.generation),
+              "sessionEpoch": NSNumber(value: snapshot.sessionEpoch),
               "identityJSON": snapshot.identityJSON as Any? ?? NSNull(),
               "sessionJSON": snapshot.sessionJSON as Any? ?? NSNull(),
               "recoveryRequired": snapshot.recoveryRequired]
+    }
+  }
+
+  @objc func isSessionCurrent(_ namespace: String, slotId: String, accessibility: String,
+                              sessionEpoch: Double, resolver resolve: @escaping RCTPromiseResolveBlock,
+                              rejecter reject: @escaping RCTPromiseRejectBlock) {
+    run(resolve, reject) { vault in
+      guard let policy = VaultAccessibility(rawValue: accessibility) else { throw SessionVaultError.invalidInput }
+      return try vault.isSessionCurrent(namespace: namespace, slot: slotId, accessibility: policy,
+                                        sessionEpoch: sessionEpoch)
     }
   }
 
@@ -65,6 +76,8 @@ class DeviceAttestationSessionVault: NSObject {
       do {
         guard let vault = Self.vault else { throw SessionVaultError.unavailable }
         resolve(try operation(vault))
+      } catch let error as SessionVaultKeychainError {
+        reject(error.vaultError.rawValue, "Unable to complete secure session storage operation.", error.bridgeError)
       } catch let error as SessionVaultError {
         reject(error.rawValue, "Unable to complete secure session storage operation.", nil)
       } catch {

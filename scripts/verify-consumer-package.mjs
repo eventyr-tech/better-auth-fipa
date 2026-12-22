@@ -39,13 +39,6 @@ function pack(directory) {
 }
 
 try {
-  // Use the same committed dependency patch as workspace CI and consumers.
-  // pnpm applies it during installation; there is no test-only adapter shim.
-  cpSync(
-    join(root, "pnpm-workspace.yaml"),
-    join(consumer, "pnpm-workspace.yaml"),
-  );
-  cpSync(join(root, "patches"), join(consumer, "patches"), { recursive: true });
   writeFileSync(
     join(consumer, "package.json"),
     JSON.stringify(
@@ -75,22 +68,6 @@ try {
     ),
   );
   run("pnpm", ["install", "--ignore-scripts", "--no-frozen-lockfile"]);
-  // The release carries the exact workaround consumers must install themselves.
-  const patchName = "@better-auth__drizzle-adapter@1.7.5.patch";
-  if (
-    !readFileSync(join(root, "patches", patchName)).equals(
-      readFileSync(
-        join(
-          consumer,
-          "node_modules/@eventyr-tech/better-auth-fipa/docs",
-          patchName,
-        ),
-      ),
-    )
-  )
-    throw new Error(
-      "Published compatibility patch does not match the validated patch",
-    );
   run(process.execPath, [
     "--input-type=module",
     "--eval",
@@ -170,7 +147,7 @@ try {
     ...testArguments,
   ]);
   console.log(
-    `${published ? "Published" : "Packed"} package pair, declarations, and patched Drizzle contracts passed. Artifacts: ${consumer}`,
+    `${published ? "Published" : "Packed"} package pair, declarations, and Drizzle contracts passed. Artifacts: ${consumer}`,
   );
 } catch (error) {
   console.error(`Consumer retained for diagnosis: ${consumer}`);

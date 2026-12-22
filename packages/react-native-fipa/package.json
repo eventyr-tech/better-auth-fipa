@@ -68,13 +68,13 @@
     "@react-native-async-storage/async-storage": ">=2.2.0 <3"
   },
   "devDependencies": {
-    "@better-auth/oauth-provider": "1.7.5",
+    "@better-auth/oauth-provider": "1.7.16",
     "@eslint/js": "^9.39.2",
     "@eventyr-tech/better-auth-fipa": "workspace:*",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.0",
-    "@vitest/coverage-v8": "4.1.11",
-    "better-auth": "1.7.5",
+    "@vitest/coverage-v8": "4.1.12",
+    "better-auth": "1.7.16",
     "eslint": "^9.39.2",
     "publint": "^0.3.21",
     "react": "19.2.3",
@@ -82,7 +82,7 @@
     "react-native-dpop": "1.0.0",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.56.1",
-    "vitest": "^4.1.11",
+    "vitest": "^4.1.12",
     "@react-native-async-storage/async-storage": "2.2.0"
   },
   "codegenConfig": {
@@ -101,6 +101,6 @@
     "@noble/curves": "2.2.0",
     "@noble/hashes": "2.2.0",
     "@scure/base": "2.0.0",
-    "zod": "4.4.3"
+    "zod": "4.6.6"
   }
 }

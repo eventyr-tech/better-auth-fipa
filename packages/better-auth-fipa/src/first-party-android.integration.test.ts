@@ -8,7 +8,6 @@ import {
 import { requireNativeAccess } from "./first-party/token-lifecycle.js";
 import { createHash, randomUUID, sign } from "node:crypto";
 import { getTestInstance } from "./fixtures/auth-instance.js";
-import type { BetterAuthPlugin } from "better-auth";
 import { oauthProvider, type OAuthOptions } from "@better-auth/oauth-provider";
 import { describe, expect, it } from "vitest";
 import { createAndroidHardwareProvider } from "./android/provider.js";
@@ -118,12 +117,7 @@ async function fixture(database: "sqlite" | "postgres", trustSeconds = 3600) {
   const { auth, testUser } = await getTestInstance(
     {
       plugins: [
-        {
-          ...oauth,
-          endpoints: oauth.endpoints as unknown as NonNullable<
-            BetterAuthPlugin["endpoints"]
-          >,
-        },
+        oauth,
         createNativeFirstPartyPlugin(options),
         {
           id: "android-test-probe",
@@ -163,7 +157,7 @@ async function fixture(database: "sqlite" | "postgres", trustSeconds = 3600) {
     const id = randomUUID();
     operations.set(id, operation);
     try {
-      return (await auth.api.androidTestOperation!({ body: { id } })) as T;
+      return (await auth.api.androidTestOperation({ body: { id } })) as T;
     } finally {
       operations.delete(id);
     }

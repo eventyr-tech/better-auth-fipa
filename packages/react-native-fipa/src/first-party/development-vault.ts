@@ -9,6 +9,7 @@ const schema = z.strictObject({
     .int()
     .nonnegative()
     .max(Number.MAX_SAFE_INTEGER - 1),
+  sessionEpoch: z.number().int().nonnegative().default(0),
   lease: z.string().nullable(),
   expiresAt: z.number().finite(),
   identityJSON: z.string().nullable(),
@@ -25,6 +26,7 @@ type RecordValue = z.infer<typeof schema>;
 const queues = new Map<string, Promise<unknown>>();
 const empty = (): RecordValue => ({
   generation: 0,
+  sessionEpoch: 0,
   lease: null,
   expiresAt: 0,
   identityJSON: null,
@@ -40,23 +42,28 @@ const empty = (): RecordValue => ({
 export function createDevelopmentVault(
   randomToken: () => Promise<string>,
 ): SessionVaultNative {
-  async function mutate<T>(
+  async function withRecord<T>(
     namespace: string,
     slot: string,
     operation: (record: RecordValue) => T | Promise<T>,
+    write = true,
   ): Promise<T> {
     const key = `fipa:development-storage:v1:${JSON.stringify([namespace, slot])}`;
     const previous = queues.get(key) ?? Promise.resolve();
     const current = previous
       .catch(() => undefined)
       .then(async () => {
-        const module =
-          await import("@react-native-async-storage/async-storage").catch(
-            () => {
-              throw new FirstPartyClientError("vault_unavailable");
-            },
-          );
-        const candidate = module.default as unknown as AsyncStorageStatic & {
+        // Expo's dynamic import result is a thenable without Promise.catch.
+        // Await it before handling rejection so native lazy bundles work too.
+        let storageExport: unknown;
+        try {
+          const module =
+            await import("@react-native-async-storage/async-storage");
+          storageExport = module.default;
+        } catch {
+          throw new FirstPartyClientError("vault_unavailable");
+        }
+        const candidate = storageExport as AsyncStorageStatic & {
           default?: AsyncStorageStatic;
         };
         const storage =
@@ -72,7 +79,7 @@ export function createDevelopmentVault(
           throw new FirstPartyClientError("vault_corrupt");
         }
         const result = await operation(record);
-        await storage.setItem(key, JSON.stringify(record));
+        if (write) await storage.setItem(key, JSON.stringify(record));
         return result;
       });
     queues.set(key, current);
@@ -92,6 +99,7 @@ export function createDevelopmentVault(
   };
   const invalidate = (r: RecordValue, recover = false) => {
     r.sessionJSON = recover ? r.recoverySessionJSON : null;
+    if (r.sessionJSON === null) r.sessionEpoch = r.generation + 1;
     r.recoverySessionJSON = r.sessionJSON;
     r.rollbackSessionJSON = null;
     r.hasInteraction = false;
@@ -101,7 +109,7 @@ export function createDevelopmentVault(
   };
   return {
     acquire: (ns, slot, _access, duration, preserveSession) =>
-      mutate(ns, slot, async (r) => {
+      withRecord(ns, slot, async (r) => {
         if (r.lease) {
           if (r.expiresAt > Date.now())
             throw new FirstPartyClientError("vault_busy");
@@ -113,11 +121,19 @@ export function createDevelopmentVault(
         return {
           leaseId: r.lease,
           generation: r.generation,
+          sessionEpoch: r.sessionEpoch,
           identityJSON: r.identityJSON,
           sessionJSON: r.sessionJSON,
           recoveryRequired: r.recoveryRequired,
         };
       }),
+    isSessionCurrent: (ns, slot, _access, sessionEpoch) =>
+      withRecord(
+        ns,
+        slot,
+        (r) => r.sessionJSON !== null && r.sessionEpoch === sessionEpoch,
+        false,
+      ),
     commit: (
       ns,
       slot,
@@ -128,11 +144,13 @@ export function createDevelopmentVault(
       recoverySessionJSON,
       hasInteraction,
     ) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
         r.rollbackSessionJSON = r.preserveSession
           ? r.recoverySessionJSON
           : null;
+        if (r.sessionJSON !== null && sessionJSON === null)
+          r.sessionEpoch = r.generation + 1;
         Object.assign(r, {
           identityJSON,
           sessionJSON,
@@ -144,44 +162,45 @@ export function createDevelopmentVault(
         return ++r.generation;
       }),
     renew: (ns, slot, lease, generation, duration) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
         r.expiresAt = Date.now() + duration;
       }),
     release: (ns, slot, lease, generation) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
         r.lease = null;
         r.generation++;
       }),
     saveIdentity: (ns, slot, lease, generation, identityJSON) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
         r.identityJSON = identityJSON;
       }),
     clearSession: (ns, slot, lease, generation) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
+        r.sessionEpoch = r.generation + 1;
         r.sessionJSON = null;
         r.recoverySessionJSON = null;
         r.rollbackSessionJSON = null;
         r.hasInteraction = false;
       }),
     abandon: (ns, slot, lease, generation) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         owned(r, lease, generation);
         return invalidate(r, r.preserveSession);
       }),
-    invalidate: (ns, slot) => mutate(ns, slot, (r) => invalidate(r)),
+    invalidate: (ns, slot) => withRecord(ns, slot, (r) => invalidate(r)),
     discard: (ns, slot, generation) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         if (r.generation !== generation) return false;
         r.recoverySessionJSON = r.rollbackSessionJSON;
         invalidate(r, true);
         return true;
       }),
     cancelInteraction: (ns, slot) =>
-      mutate(ns, slot, (r) => {
+      withRecord(ns, slot, (r) => {
         if (r.lease && r.expiresAt > Date.now() && !r.preserveSession)
           throw new FirstPartyClientError("vault_busy");
         if (!r.lease && !r.hasInteraction)
