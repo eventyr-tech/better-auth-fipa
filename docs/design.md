@@ -41,9 +41,10 @@ The native client reports an explicit token grant rejection as
 and include the numeric status when available.
 
 Native clients in the same JavaScript runtime coordinate credential preparation
-and refresh for a shared storage namespace. Regular resource requests release
-their read-only vault lease before signing and sending, so slow responses do not
-block other requests. Refresh owns its lease until token rotation is committed.
+and refresh per account slot in a shared storage namespace. Aborting a queued
+request releases its caller immediately. Regular resource requests release their
+read-only vault lease before signing and sending, so slow responses do not block
+other requests. Refresh owns its lease until token rotation is committed.
 Cancellation and logout fence late responses from the affected account.
 
 ## Native authentication flow

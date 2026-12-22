@@ -27,7 +27,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-it("shares a refresh across clients without holding the vault during resource HTTP", async () => {
+async function nativeSessions(send: NativeTransport["send"]) {
   const randomToken = () =>
     Promise.resolve(randomBytes(32).toString("base64url"));
   const nativeConfig = {
@@ -37,39 +37,6 @@ it("shares a refresh across clients without holding the vault during resource HT
   };
   const namespace = firstPartyStorageNamespace(nativeConfig);
   const vault = createMemorySessionVaultCollection();
-  const refreshing = deferred();
-  const allowRefresh = deferred();
-  const loadingResource = deferred();
-  const allowResource = deferred();
-  const account = { subject: "test-user", credentialId: "test-credential" };
-  const send = vi.fn(async (_requestId: string, url: string) => {
-    let payload: unknown = { ok: true };
-    if (url.endsWith("/oauth2/token")) {
-      refreshing.resolve();
-      await allowRefresh.promise;
-      payload = {
-        token_type: "DPoP",
-        access_token: "test-access",
-        expires_in: 3600,
-        expires_at: Math.floor(Date.now() / 1000) + 3600,
-        refresh_token: "test-rotated-refresh",
-        scope: "offline_access",
-        first_party_account: {
-          sub: account.subject,
-          credential_id: account.credentialId,
-        },
-      };
-    } else if (url.endsWith("/slow-resource")) {
-      loadingResource.resolve();
-      await allowResource.promise;
-    }
-    return {
-      url,
-      status: 200,
-      headersJSON: "{}",
-      body: JSON.stringify(payload),
-    };
-  });
   const transport = {
     randomToken,
     send,
@@ -89,26 +56,76 @@ it("shares a refresh across clients without holding the vault during resource HT
           Promise.reject(new Error("expected an existing sign-in")),
       }),
     ).client;
-  const firstClient = compose();
-  const { slotId } = await firstClient.accounts.create();
-  const record = vault.record(namespace, slotId).record;
-  record.identityJSON = JSON.stringify({
-    version: 1,
-    dpopAlias: slotId,
-    dpopJkt: await randomToken(),
-    providerKeyId: "test-key",
-    providerScope: slotId,
-    account,
+  const client = compose();
+  const addAccount = async (subject: string) => {
+    const { slotId } = await client.accounts.create();
+    const record = vault.record(namespace, slotId).record;
+    const account = { subject, credentialId: subject + "-credential" };
+    record.identityJSON = JSON.stringify({
+      version: 1,
+      dpopAlias: slotId,
+      dpopJkt: await randomToken(),
+      providerKeyId: "test-key",
+      providerScope: slotId,
+      account,
+    });
+    record.sessionJSON = JSON.stringify({
+      version: 1,
+      phase: "active",
+      authSession: subject + "-session",
+      refreshToken: subject,
+      scopes: ["offline_access"],
+      account,
+    });
+    record.recoverySessionJSON = record.sessionJSON;
+    return { slotId, record };
+  };
+  return { client, compose, addAccount };
+}
+
+function issuedTokens(subject: string) {
+  return {
+    token_type: "DPoP",
+    access_token: subject + "-access",
+    expires_in: 3600,
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    refresh_token: subject + "-rotated-refresh",
+    scope: "offline_access",
+    first_party_account: {
+      sub: subject,
+      credential_id: subject + "-credential",
+    },
+  };
+}
+
+it("shares a refresh across clients without holding the vault during resource HTTP", async () => {
+  const refreshing = deferred();
+  const allowRefresh = deferred();
+  const loadingResource = deferred();
+  const allowResource = deferred();
+  const send = vi.fn(async (_requestId: string, url: string) => {
+    let payload: unknown = { ok: true };
+    if (url.endsWith("/oauth2/token")) {
+      refreshing.resolve();
+      await allowRefresh.promise;
+      payload = issuedTokens("test-user");
+    } else if (url.endsWith("/slow-resource")) {
+      loadingResource.resolve();
+      await allowResource.promise;
+    }
+    return {
+      url,
+      status: 200,
+      headersJSON: "{}",
+      body: JSON.stringify(payload),
+    };
   });
-  record.sessionJSON = JSON.stringify({
-    version: 1,
-    phase: "active",
-    authSession: "test-session",
-    refreshToken: "test-refresh",
-    scopes: ["offline_access"],
-    account,
-  });
-  record.recoverySessionJSON = record.sessionJSON;
+  const {
+    client: firstClient,
+    compose,
+    addAccount,
+  } = await nativeSessions(send);
+  const { slotId, record } = await addAccount("test-user");
 
   const slow = firstClient.fetch(
     slotId,
@@ -133,6 +150,79 @@ it("shares a refresh across clients without holding the vault during resource HT
   }
   await expect(slow).resolves.toMatchObject({ status: 200 });
 });
+
+it("lets another account proceed and aborts queued work during a slow refresh", async () => {
+  const refreshing = deferred();
+  const allowRefresh = deferred();
+  const send = vi.fn<NativeTransport["send"]>(
+    async (_requestId, url, _method, _headers, body) => {
+      let payload: unknown = { ok: true };
+      if (url.endsWith("/oauth2/token")) {
+        const subject = new URLSearchParams(body ?? "").get("refresh_token");
+        if (subject === "slow-account") {
+          refreshing.resolve();
+          await allowRefresh.promise;
+        }
+        if (!subject) throw new Error("expected a saved refresh token");
+        payload = issuedTokens(subject);
+      }
+      return {
+        url,
+        status: 200,
+        headersJSON: "{}",
+        body: JSON.stringify(payload),
+      };
+    },
+  );
+  const { client, compose, addAccount } = await nativeSessions(send);
+  const slow = await addAccount("slow-account");
+  const fast = await addAccount("fast-account");
+  const otherClient = compose();
+  await otherClient.restore(fast.slotId);
+  const pending = client.restore(slow.slotId);
+  await refreshing.promise;
+
+  const cancel = new AbortController();
+  const queued = otherClient.fetch(
+    slow.slotId,
+    "https://issuer.example/queued",
+    {
+      signal: cancel.signal,
+    },
+  );
+  const aborted = queued.catch((error: unknown) => error);
+  const independent = otherClient.fetch(
+    fast.slotId,
+    "https://issuer.example/independent",
+  );
+  const settled = Promise.allSettled([pending, queued, independent]);
+  try {
+    cancel.abort();
+    // A turn of the event loop is enough for local vault work. The slow
+    // account's transport stays blocked until after these observations.
+    const nextTurn = new Promise<"pending">((resolve) =>
+      setTimeout(() => resolve("pending"), 0),
+    );
+    const [abortResult, independentResult] = await Promise.all([
+      Promise.race([aborted, nextTurn]),
+      Promise.race([independent, nextTurn]),
+    ]);
+    expect(abortResult).toMatchObject({ code: "cancelled" });
+    expect(independentResult).toMatchObject({ status: 200 });
+  } finally {
+    allowRefresh.resolve();
+    await settled;
+  }
+
+  await client.fetch(slow.slotId, "https://issuer.example/after-refresh");
+  expect(send.mock.calls.map(([, url]) => url)).not.toContain(
+    "https://issuer.example/queued",
+  );
+  expect(
+    send.mock.calls.filter(([, url]) => url.endsWith("/oauth2/token")),
+  ).toHaveLength(2);
+});
+
 async function load(
   platform: string,
   absent?: string,

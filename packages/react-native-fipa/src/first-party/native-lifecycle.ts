@@ -11,12 +11,15 @@ import {
 import { FirstPartyClientError } from "./errors.ts";
 import { createNativeProtocolTransport } from "./native-transport.ts";
 import { createNativeBrowser } from "./native-browser.ts";
-// Serialize only catalog/credential preparation and refresh within this runtime.
-// Resource signing and HTTP run after this queue releases; native leases still
-// fence credential mutations across runtimes.
+// Share the short catalog read across a namespace. Each account has its own
+// preparation queue, and resource HTTP starts after that queue releases.
 const requestQueues = new Map<
   string,
-  { tail: Promise<void>; epochs: Map<string, object> }
+  {
+    catalogTail: Promise<void>;
+    slotTails: Map<string, Promise<void>>;
+    epochs: Map<string, object>;
+  }
 >();
 
 export type NativeFirstPartyConfiguration = Omit<
@@ -74,23 +77,40 @@ export function createNativeLifecycle(
       },
     },
   );
-  // Check catalog membership before key preparation. The durable retired and
-  // superseded identity markers fence operations already past this check.
+  const namespace = firstPartyStorageNamespace(config);
+  let queue = requestQueues.get(namespace);
+  if (!queue) {
+    queue = {
+      catalogTail: Promise.resolve(),
+      slotTails: new Map(),
+      epochs: new Map(),
+    };
+    requestQueues.set(namespace, queue);
+  }
+  const requests = queue;
+  const settle = () => undefined;
+
+  // Catalog membership reads share one vault record across all slots. Release
+  // that record before starting any account-specific work.
+  function requireSlot(slot: string, ensureCurrent?: () => void) {
+    const result = requests.catalogTail.then(() => {
+      ensureCurrent?.();
+      return catalog.require(slot);
+    });
+    requests.catalogTail = result.then(settle, settle);
+    return result;
+  }
+
+  // The durable retired and superseded identity markers fence any operations
+  // already past this check.
   function checked<Args extends unknown[], Result>(
     operation: (slot: string, ...args: Args) => Promise<Result>,
   ) {
     return async (slot: string, ...args: Args): Promise<Result> => {
-      await catalog.require(slot);
+      await requireSlot(slot);
       return operation(slot, ...args);
     };
   }
-  const namespace = firstPartyStorageNamespace(config);
-  let queue = requestQueues.get(namespace);
-  if (!queue) {
-    queue = { tail: Promise.resolve(), epochs: new Map() };
-    requestQueues.set(namespace, queue);
-  }
-  const requests = queue;
   function invalidateQueued<Args extends unknown[], Result>(
     operation: (slot: string, ...args: Args) => Promise<Result>,
   ) {
@@ -104,20 +124,44 @@ export function createNativeLifecycle(
     operation: (slot: string, ...args: Args) => Promise<Result>,
     signalFor: (...args: Args) => AbortSignal | undefined,
   ) {
-    const run = checked(operation);
     return (slot: string, ...args: Args): Promise<Result> => {
       const epoch = requests.epochs.get(slot);
       const signal = signalFor(...args);
-      const result = requests.tail.then(() => {
+      const ensureCurrent = () => {
         if (signal?.aborted || epoch !== requests.epochs.get(slot))
           throw new FirstPartyClientError("cancelled");
-        return run(slot, ...args);
+      };
+      if (signal?.aborted)
+        return Promise.reject(new FirstPartyClientError("cancelled"));
+
+      let running = false;
+      const previous = requests.slotTails.get(slot) ?? Promise.resolve();
+      const result = previous.then(async () => {
+        ensureCurrent();
+        await requireSlot(slot, ensureCurrent);
+        ensureCurrent();
+        running = true;
+        return operation(slot, ...args);
       });
-      requests.tail = result.then(
-        () => undefined,
-        () => undefined,
-      );
-      return result;
+      const tail = result.then(settle, settle);
+      requests.slotTails.set(slot, tail);
+      void tail.then(() => {
+        if (requests.slotTails.get(slot) === tail)
+          requests.slotTails.delete(slot);
+      });
+
+      if (!signal) return result;
+      let abort!: () => void;
+      const cancelled = new Promise<never>((_resolve, reject) => {
+        abort = () => {
+          // Once running, the operation owns cancellation and lease cleanup.
+          if (!running) reject(new FirstPartyClientError("cancelled"));
+        };
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      return Promise.race([result, cancelled]).finally(() => {
+        signal.removeEventListener("abort", abort);
+      });
     };
   }
   const prepareResource = ordered(
