@@ -560,11 +560,11 @@ export function createFirstPartyClientCore(
     parameters: URLSearchParams,
   ) {
     const url = `${issuer}${path}`;
+    const tokenExchange = path === "/oauth2/token";
     // This identifier correlates diagnostics only and carries no auth state.
-    const requestId =
-      path === "/oauth2/token"
-        ? `fipa-${Date.now().toString(36)}-${(++tokenRequestSequence).toString(36)}-${Math.random().toString(36).slice(2, 12).padEnd(10, "0")}`
-        : undefined;
+    const requestId = tokenExchange
+      ? `fipa-${Date.now().toString(36)}-${(++tokenRequestSequence).toString(36)}-${Math.random().toString(36).slice(2, 12).padEnd(10, "0")}`
+      : undefined;
     const response = await signedRequest(tx, identity, {
       url,
       method: "POST",
@@ -589,19 +589,24 @@ export function createFirstPartyClientCore(
       requestedRetry > now && requestedRetry <= now + 86400 * 1000
         ? requestedRetry
         : undefined;
-    if (
-      path === "/oauth2/token" &&
-      (response.status === 429 || response.status >= 500)
-    ) {
+    const { status } = response;
+    if (tokenExchange && (status === 429 || status >= 500)) {
       throw new FirstPartyClientError("request_failed", undefined, undefined, {
-        httpStatus: response.status,
+        httpStatus: status,
         requestId,
         retryAt,
       });
     }
-    const body = jsonResponse(response.body);
+    let body: unknown;
+    try {
+      body = jsonResponse(response.body);
+    } catch (error) {
+      // Gateways may return HTML or an empty body. The token error still
+      // carries the HTTP status and the request ID sent to the gateway.
+      if (!tokenExchange || status === 200) throw error;
+    }
     return {
-      status: response.status,
+      status,
       requestId,
       body,
       retryAt,
@@ -630,7 +635,11 @@ export function createFirstPartyClientCore(
         rejectedGrant ? "reauthentication_required" : "request_failed",
         undefined,
         undefined,
-        { httpStatus: response.status, requestId: response.requestId },
+        {
+          httpStatus: response.status,
+          requestId: response.requestId,
+          retryAt: response.retryAt,
+        },
       );
     }
     const parsed = z

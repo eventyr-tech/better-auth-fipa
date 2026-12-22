@@ -756,6 +756,8 @@ describe("FiPA client against real Better Auth endpoints", () => {
       "request_failed",
     ],
     [503, "<html>Service unavailable</html>", "request_failed"],
+    [401, "", "request_failed"],
+    [403, "<html>Forbidden</html>", "request_failed"],
     [
       400,
       JSON.stringify({ error: "invalid_grant" }),
