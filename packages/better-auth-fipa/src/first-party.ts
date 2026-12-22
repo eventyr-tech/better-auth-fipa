@@ -8,6 +8,7 @@ export {
 export type {
   NativeTokenOptions,
   FirstPartyTokenContext,
+  ResourceVerificationFailure,
 } from "./first-party/token-lifecycle.js";
 export type { LegacyCompatibilityOptions } from "./first-party/legacy-v1/adapter.js";
 export type { LegacyClientPolicy } from "./first-party/legacy-v1/contract.js";

@@ -1985,7 +1985,28 @@ for (const database of ["sqlite", "postgres"] as const)
       });
       await expect(
         f.run((ctx) => requireNativeAccess(ctx, f.tokenOptions, accessInput())),
-      ).rejects.toMatchObject({ statusCode: 401 });
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        body: { error: "invalid_token" },
+        resourceVerificationFailure: {
+          profile: FIRST_PARTY_PROFILE,
+          stage: "token_family",
+          reason: "rejected",
+        },
+      });
+      const missingProof = accessInput();
+      missingProof.headers.delete("dpop");
+      await expect(
+        f.run((ctx) => requireLegacyAccess(ctx, f.tokenOptions, missingProof)),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+        body: { error: "invalid_token" },
+        resourceVerificationFailure: {
+          profile: "legacy-v1",
+          stage: "request_proof",
+          reason: "proof_missing",
+        },
+      });
       expect(
         await f.run((ctx) =>
           requireLegacyAccess(ctx, f.tokenOptions, accessInput()),

@@ -31,6 +31,11 @@ authorization codes and token families. Resource handlers use
 state. Cookie authentication or generic bearer-token validation cannot replace
 that resource guard.
 
+Resource guards return a generic unauthorized response to the requester. The
+server-side error carries a non-enumerable `resourceVerificationFailure` with a
+bounded profile, stage and reason for host diagnostics. Hosts can correlate this
+with their request ID without recording tokens, proofs or provider exceptions.
+
 ## Native authentication flow
 
 1. The SDK prepares an account slot and native signing keys.

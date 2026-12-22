@@ -591,6 +591,50 @@ export async function requireLegacyAccess(
   );
 }
 
+export type ResourceVerificationFailure = {
+  profile: typeof FIRST_PARTY_PROFILE | "legacy-v1";
+  stage:
+    | "authorization_header"
+    | "access_token_index"
+    | "token_family"
+    | "credential"
+    | "resource_policy"
+    | "oauth_provider"
+    | "token_binding"
+    | "request_proof";
+  reason:
+    | "rejected"
+    | "operational_failure"
+    | "invalid_request_proof"
+    | "proof_missing"
+    | "proof_replayed"
+    | "proof_stale"
+    | "proof_url_mismatch"
+    | "proof_method_mismatch"
+    | "proof_token_mismatch"
+    | "proof_key_mismatch";
+};
+
+function resourceFailureReason(
+  error: unknown,
+): ResourceVerificationFailure["reason"] {
+  if (!isDpopProofError(error)) {
+    return isAPIError(error) ? "rejected" : "operational_failure";
+  }
+  const message = error.message;
+  if (message.includes("bounded DPoP proof is required"))
+    return "proof_missing";
+  if (message.includes("jti has already been used")) return "proof_replayed";
+  if (message.includes("iat is outside the accepted window"))
+    return "proof_stale";
+  if (message.includes("htu does not match")) return "proof_url_mismatch";
+  if (message.includes("htm does not match")) return "proof_method_mismatch";
+  if (message.includes("ath does not match")) return "proof_token_mismatch";
+  if (message.includes("key does not match the bound token"))
+    return "proof_key_mismatch";
+  return "invalid_request_proof";
+}
+
 interface AccessRequest {
   headers: Headers;
   method: string;
@@ -606,16 +650,19 @@ async function requireProfileAccess(
   profile: typeof FIRST_PARTY_PROFILE | "legacy-v1",
   legacyPolicies: readonly LegacyClientPolicy[],
 ) {
+  let stage: ResourceVerificationFailure["stage"] = "authorization_header";
   try {
     const authorization = input.headers.get("authorization");
     if (!authorization || !/^DPoP [^\s]+$/i.test(authorization))
       throw invalidGrant();
     const token = authorization.slice(5);
+    stage = "access_token_index";
     const index = await ctx.context.adapter.findOne<AccessIndex>({
       model: "firstPartyAccess",
       where: [{ field: "tokenHash", value: tokenHash(ctx, "access", token) }],
     });
     if (!index || index.expiresAt <= new Date()) throw invalidGrant();
+    stage = "token_family";
     const family = await activeFamily(
       ctx,
       options,
@@ -623,16 +670,20 @@ async function requireProfileAccess(
       legacyPolicies,
     );
     if (family.assurance.profile !== profile) throw invalidGrant();
+    stage = "credential";
     await checkCredential(ctx, family);
+    stage = "resource_policy";
     if (
       input.scopes.some((scope) => !index.scopes.includes(scope)) ||
       (input.resource && !index.resources.includes(input.resource))
     )
       throw invalidGrant();
+    stage = "oauth_provider";
     const payload = await getFirstPartyOAuthApi(
       ctx,
       options.oauth,
     ).requireActiveAccessToken(token, family.clientId);
+    stage = "token_binding";
     const confirmation = z.object({ jkt: z.string() }).safeParse(payload.cnf);
     const audiences =
       typeof payload.aud === "string" ? [payload.aud] : payload.aud;
@@ -645,6 +696,7 @@ async function requireProfileAccess(
         (!Array.isArray(audiences) || !audiences.includes(input.resource)))
     )
       throw invalidGrant();
+    stage = "request_proof";
     await verifyFirstPartyDpop({
       headers: input.headers,
       method: input.method,
@@ -660,12 +712,21 @@ async function requireProfileAccess(
       scopes: index.scopes,
       assurance: family.assurance,
     };
-  } catch {
-    throw new APIError(
+  } catch (error) {
+    const rejection = new APIError(
       "UNAUTHORIZED",
       { error: "invalid_token" },
       { "www-authenticate": 'DPoP error="invalid_token"' },
     );
+    // Hosts can log this bounded diagnostic. The HTTP response stays generic.
+    Object.defineProperty(rejection, "resourceVerificationFailure", {
+      value: {
+        profile,
+        stage,
+        reason: resourceFailureReason(error),
+      } satisfies ResourceVerificationFailure,
+    });
+    throw rejection;
   }
 }
 
