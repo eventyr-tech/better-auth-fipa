@@ -384,6 +384,9 @@ export function createSessionCoordinator(
           }
         }
         throw new FirstPartyClientError(safe.code, cleanup, undefined, {
+          httpStatus: safe.httpStatus,
+          requestId: safe.requestId,
+          retryAt: safe.retryAt,
           keychainFailure,
         });
       } finally {

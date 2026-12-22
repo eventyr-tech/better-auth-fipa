@@ -37,19 +37,25 @@ export type KeychainFailure = Readonly<{
 }>;
 
 type ErrorDiagnostics = {
+  httpStatus?: number | undefined;
   keychainFailure?: KeychainFailure | undefined;
+  requestId?: string | undefined;
+  retryAt?: number | undefined;
 };
 
 /** No original exception, response, capability, or native message is retained. */
 export class FirstPartyClientError extends Error {
   override readonly name = "FirstPartyClientError";
+  readonly httpStatus: number | undefined;
   readonly keychainFailure: KeychainFailure | undefined;
+  readonly requestId: string | undefined;
+  readonly retryAt: number | undefined;
 
   constructor(
     readonly code: FirstPartyErrorCode,
     readonly cleanup?: "complete" | "not-owned" | "uncertain",
     readonly remoteCleanup?: "confirmed" | "unconfirmed",
-    { keychainFailure }: ErrorDiagnostics = {},
+    { httpStatus, keychainFailure, requestId, retryAt }: ErrorDiagnostics = {},
   ) {
     super(
       code === "app_attest_unavailable"
@@ -62,7 +68,10 @@ export class FirstPartyClientError extends Error {
               ? "Session storage is unavailable. Rebuild the app with the SDK native modules and the AsyncStorage peer dependency for development mode."
               : "The authentication operation could not be completed.",
     );
+    this.httpStatus = httpStatus;
     this.keychainFailure = keychainFailure;
+    this.requestId = requestId;
+    this.retryAt = retryAt;
   }
 }
 

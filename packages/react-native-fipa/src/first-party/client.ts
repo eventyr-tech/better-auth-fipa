@@ -28,6 +28,7 @@ import {
 
 const PROFILE = "device-attestation-fipa-v1";
 const capability = z.string().min(1).max(16384);
+let tokenRequestSequence = 0;
 export type ConfirmedAccount = z.infer<typeof accountSchema>;
 const bindingSchema = z.strictObject({
   profile: z.literal(PROFILE),
@@ -551,28 +552,51 @@ export function createFirstPartyClientCore(
     parameters: URLSearchParams,
   ) {
     const url = `${issuer}${path}`;
+    // This identifier correlates diagnostics only and carries no auth state.
+    const requestId =
+      path === "/oauth2/token"
+        ? `fipa-${Date.now().toString(36)}-${(++tokenRequestSequence).toString(36)}-${Math.random().toString(36).slice(2, 12).padEnd(10, "0")}`
+        : undefined;
     const response = await signedRequest(tx, identity, {
       url,
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
+        ...(requestId ? { "X-Request-Id": requestId } : {}),
       },
       body: parameters.toString(),
       maximumResponseBytes: 65536,
     });
+    const responseHeaders = new Headers(response.headers);
+    const retry =
+      responseHeaders.get("retry-after") ??
+      responseHeaders.get("x-retry-after");
+    const now = Date.now();
+    const requestedRetry =
+      retry && /^\d{1,5}$/.test(retry)
+        ? now + Number(retry) * 1000
+        : Date.parse(retry ?? "");
+    const retryAt =
+      requestedRetry > now && requestedRetry <= now + 86400 * 1000
+        ? requestedRetry
+        : undefined;
+    if (
+      path === "/oauth2/token" &&
+      (response.status === 429 || response.status >= 500)
+    ) {
+      throw new FirstPartyClientError("request_failed", undefined, undefined, {
+        httpStatus: response.status,
+        requestId,
+        retryAt,
+      });
+    }
     const body = jsonResponse(response.body);
-    const retry = Object.entries(response.headers ?? {}).find(
-      ([name]) => name.toLowerCase() === "retry-after",
-    )?.[1];
-    const seconds = retry && /^\d{1,5}$/.test(retry) ? Number(retry) : 0;
     return {
       status: response.status,
+      requestId,
       body,
-      retryAt:
-        seconds > 0 && seconds <= 86400
-          ? Date.now() + seconds * 1000
-          : undefined,
+      retryAt,
     };
   }
   async function tokens(
@@ -582,8 +606,19 @@ export function createFirstPartyClientCore(
     authSession: string,
   ) {
     const response = await post(tx, identity, "/oauth2/token", form);
-    if (response.status !== 200)
-      throw new FirstPartyClientError("reauthentication_required");
+    if (response.status !== 200) {
+      const grant = z
+        .object({ error: z.literal("invalid_grant") })
+        .safeParse(response.body);
+      const rejectedGrant =
+        (response.status === 400 || response.status === 401) && grant.success;
+      throw new FirstPartyClientError(
+        rejectedGrant ? "reauthentication_required" : "request_failed",
+        undefined,
+        undefined,
+        { httpStatus: response.status, requestId: response.requestId },
+      );
+    }
     const parsed = z
       .object({
         token_type: z.literal("DPoP"),

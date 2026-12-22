@@ -36,6 +36,10 @@ server-side error carries a non-enumerable `resourceVerificationFailure` with a
 bounded profile, stage and reason for host diagnostics. Hosts can correlate this
 with their request ID without recording tokens, proofs or provider exceptions.
 
+The native client reports an explicit token grant rejection as
+`reauthentication_required`. Other failed HTTP exchanges use `request_failed`
+and include the numeric status when available.
+
 Native clients in the same JavaScript runtime coordinate credential preparation
 and refresh for a shared storage namespace. Regular resource requests release
 their read-only vault lease before signing and sending, so slow responses do not

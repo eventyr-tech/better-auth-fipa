@@ -646,13 +646,23 @@ describe("native session coordination", () => {
       domain: "DeviceAttestation.SessionVault.Keychain",
       userInfo: { keychainOperation: "update", keychainStatus: -25308 },
     });
-    const failure = new FirstPartyClientError("request_failed");
+    const failure = new FirstPartyClientError(
+      "request_failed",
+      undefined,
+      undefined,
+      {
+        httpStatus: 503,
+        requestId: "test-request-id",
+      },
+    );
 
     await expect(
       coordinator.run("slot", () => Promise.reject(failure)),
     ).rejects.toMatchObject({
       code: "request_failed",
       cleanup: "uncertain",
+      httpStatus: 503,
+      requestId: "test-request-id",
       keychainFailure: { operation: "update", status: -25308 },
     });
   });

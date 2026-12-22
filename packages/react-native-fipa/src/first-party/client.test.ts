@@ -743,6 +743,50 @@ describe("FiPA client against real Better Auth endpoints", () => {
     JSON.parse(
       Buffer.from(proof.split(".")[1]!, "base64url").toString(),
     ) as Record<string, unknown>;
+  it.each([
+    [
+      429,
+      JSON.stringify({ error: "temporarily_unavailable" }),
+      "request_failed",
+    ],
+    [503, "<html>Service unavailable</html>", "request_failed"],
+    [
+      400,
+      JSON.stringify({ error: "invalid_grant" }),
+      "reauthentication_required",
+    ],
+  ])(
+    "reports failed refresh HTTP %i without reusing a credential",
+    async (status, body, code) => {
+      const f = await fixture();
+      await f.respond(await f.client.start("slot"));
+      const send = f.ports.send;
+      const refreshAttempt = vi.fn<(requestId: string | undefined) => void>();
+      f.ports.send = async (request) => {
+        if (!isNonceStage(request, "refresh")) return send(request);
+        refreshAttempt(request.headers["X-Request-Id"]);
+        return { url: request.url, status, headers: {}, body };
+      };
+
+      const failure = await f.client
+        .restore("slot")
+        .catch((error: unknown) => error);
+      const requestId = refreshAttempt.mock.calls[0]?.[0];
+      expect(requestId).toMatch(/^fipa-[a-z0-9]+-[a-z0-9]+-[a-z0-9]{10}$/);
+      expect(failure).toMatchObject({
+        code,
+        httpStatus: status,
+        requestId,
+      });
+      expect(refreshAttempt).toHaveBeenCalledTimes(1);
+      expect(f.storage.record.sessionJSON).toBeNull();
+      await expect(f.client.restore("slot")).resolves.toMatchObject({
+        kind: "signed-out",
+      });
+      expect(refreshAttempt).toHaveBeenCalledTimes(1);
+    },
+  );
+
   const nonceResponse = (url: string, resource: boolean) => ({
     url,
     status: resource ? 401 : 400,
