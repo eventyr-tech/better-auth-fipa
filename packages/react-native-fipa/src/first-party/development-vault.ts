@@ -50,13 +50,17 @@ export function createDevelopmentVault(
     const current = previous
       .catch(() => undefined)
       .then(async () => {
-        const module =
-          await import("@react-native-async-storage/async-storage").catch(
-            () => {
-              throw new FirstPartyClientError("vault_unavailable");
-            },
-          );
-        const candidate = module.default as unknown as AsyncStorageStatic & {
+        // Expo's dynamic import result is a thenable without Promise.catch.
+        // Await it before handling rejection so native lazy bundles work too.
+        let storageExport: unknown;
+        try {
+          const module =
+            await import("@react-native-async-storage/async-storage");
+          storageExport = module.default;
+        } catch {
+          throw new FirstPartyClientError("vault_unavailable");
+        }
+        const candidate = storageExport as AsyncStorageStatic & {
           default?: AsyncStorageStatic;
         };
         const storage =
