@@ -11,3 +11,5 @@ overrides:
   "xcode@3.0.1>uuid": 11.1.1
   # Keep Zod 4 consumers on a version with bounded collection validation.
   "zod@>=4 <4.6.6": 4.6.6
+  # Vitest also accepts vulnerable Vite 8.1 releases.
+  "vitest@4.1.12>vite": 8.1.7
