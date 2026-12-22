@@ -1,6 +1,6 @@
 {
   "name": "@eventyr-tech/react-native-fipa",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "React Native client for attested first-party authentication with Better Auth FIPA.",
   "type": "module",
   "license": "MIT",
@@ -62,15 +62,16 @@
     "test:android": "node scripts/verify-android.mjs"
   },
   "peerDependencies": {
+    "@react-native-async-storage/async-storage": ">=2.2.0 <3",
     "react": ">=19.2.0 <20",
     "react-native": ">=0.86.0 <0.87.0",
-    "react-native-dpop": "1.0.0",
-    "@react-native-async-storage/async-storage": ">=2.2.0 <3"
+    "react-native-dpop": "1.0.0"
   },
   "devDependencies": {
     "@better-auth/oauth-provider": "1.7.16",
     "@eslint/js": "^9.39.2",
     "@eventyr-tech/better-auth-fipa": "workspace:*",
+    "@react-native-async-storage/async-storage": "2.2.0",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.0",
     "@vitest/coverage-v8": "4.1.12",
@@ -82,8 +83,7 @@
     "react-native-dpop": "1.0.0",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.56.1",
-    "vitest": "^4.1.12",
-    "@react-native-async-storage/async-storage": "2.2.0"
+    "vitest": "^4.1.12"
   },
   "codegenConfig": {
     "name": "DeviceAttestationSpec",
