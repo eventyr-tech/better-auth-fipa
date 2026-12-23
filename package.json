@@ -19,6 +19,7 @@
     "test:drizzle": "turbo run test:drizzle --filter=@eventyr-tech/better-auth-fipa",
     "test:consumer": "turbo run build --filter=@eventyr-tech/better-auth-fipa --filter=@eventyr-tech/react-native-fipa && node scripts/verify-consumer-package.mjs",
     "test:published": "node scripts/verify-consumer-package.mjs --published",
+    "release:alpha": "node scripts/release-alpha.mjs",
     "package:check": "turbo run package:check",
     "dev": "turbo run dev",
     "test:ios": "turbo run test:ios",

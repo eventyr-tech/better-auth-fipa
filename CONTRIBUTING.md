@@ -118,14 +118,18 @@ npm view @eventyr-tech/better-auth-fipa versions --json
 npm view @eventyr-tech/react-native-fipa versions --json
 ```
 
-A registry 404 is expected before each package's first publication; an existing
+A registry 404 is expected before each package's first publication. An existing
 version cannot be overwritten. Keep a record of the source commit and both
-published versions. Publish from the workspace so pnpm resolves workspace
-references when packing:
+published versions.
+
+Run `pnpm release:alpha` to build, pack, and smoke-test both release archives
+without uploading them. CI runs this check as well. When publication is
+approved, use the same command with `--publish`. That invocation builds and
+tests its own archives, then publishes those exact files under the `alpha` tag.
+Publishing directly from either package directory fails.
 
 ```sh
-pnpm --filter @eventyr-tech/better-auth-fipa publish --access public --tag alpha
-pnpm --filter @eventyr-tech/react-native-fipa publish --access public --tag alpha
+pnpm release:alpha --publish
 npm view @eventyr-tech/better-auth-fipa dist-tags --json
 npm view @eventyr-tech/react-native-fipa dist-tags --json
 TEST_DATABASE_URL=postgres://user:password@127.0.0.1:55438/better_auth pnpm test:published
@@ -134,9 +138,11 @@ TEST_DATABASE_URL=postgres://user:password@127.0.0.1:55438/better_auth pnpm test
 `test:published` installs the exact manifest versions from npm (not local
 tarballs), checks the shipped compatibility patch, public exports and native
 declarations, and runs the full server Drizzle contracts. If one publication
-succeeds and the other fails, finish the missing publication without attempting
-to republish or overwrite the successful version. Announce the pair only after
-the registry verification succeeds.
+succeeds and the other fails, rerun the release command from the same commit. It
+skips existing versions only when the registry digest matches the newly verified
+archive. If either version already contains different bytes, it stops before
+uploading either package. Announce the pair after registry verification
+succeeds.
 
 For development-provider changes, run the shared TypeScript integration suite.
 It exercises the real software evidence/DPoP implementation against Better Auth

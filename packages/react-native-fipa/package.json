@@ -52,6 +52,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "prepublishOnly": "node -e \"console.error('Use pnpm release:alpha from the repository root to verify the package pair.'); process.exit(1)\"",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",

@@ -59,6 +59,7 @@
     "tag": "alpha"
   },
   "scripts": {
+    "prepublishOnly": "node -e \"console.error('Use pnpm release:alpha from the repository root to verify the package pair.'); process.exit(1)\"",
     "build": "tsc -p tsconfig.build.json && node ../../scripts/sync-server-docs.mjs",
     "check": "pnpm format:check && pnpm build && pnpm lint && pnpm typecheck && pnpm test:coverage && pnpm package:check",
     "format": "prettier --write .",
