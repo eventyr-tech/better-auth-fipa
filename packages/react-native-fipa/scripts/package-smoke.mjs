@@ -7,20 +7,36 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const directory = fileURLToPath(new URL("..", import.meta.url));
 const temporary = mkdtempSync(join(tmpdir(), "native-attestation-pack-"));
 try {
+  const [suppliedTarball] = process.argv.slice(2);
+  const tarball = suppliedTarball ? resolve(suppliedTarball) : null;
+  const packArgs = tarball
+    ? ["--dry-run", tarball]
+    : ["--pack-destination", temporary];
   const [packed] = JSON.parse(
-    execFileSync("npm", ["pack", "--json", "--pack-destination", temporary], {
+    execFileSync("npm", ["pack", "--json", ...packArgs], {
       cwd: directory,
       encoding: "utf8",
     }),
   );
   const files = new Set(packed.files.map((file) => file.path));
+  const manifest = JSON.parse(
+    readFileSync(join(directory, "package.json"), "utf8"),
+  );
+  if (packed.name !== manifest.name || packed.version !== manifest.version) {
+    throw new Error("Packed native package metadata is invalid.");
+  }
   for (const required of [
+    ...Object.values(manifest.exports).flatMap((entry) =>
+      (typeof entry === "string" ? [entry] : Object.values(entry)).map(
+        (target) => target.replace(/^\.\//, ""),
+      ),
+    ),
     "DeviceAttestation.podspec",
     "android/build.gradle",
     "android/settings.gradle",
@@ -63,11 +79,6 @@ try {
     "dist/first-party/android-storage-recovery.js",
     "src/NativeSessionVault.ts",
     "src/NativeDeviceAttestation.ts",
-    "dist/index.d.ts",
-    "dist/core.js",
-    "dist/first-party.js",
-    "dist/first-party.d.ts",
-    "src/first-party.ts",
     "dist/first-party/native-client.js",
     "dist/first-party/android-keys.js",
     "dist/first-party/android-client.js",
@@ -111,7 +122,7 @@ try {
       "--legacy-peer-deps",
       "--no-audit",
       "--no-fund",
-      join(temporary, packed.filename),
+      tarball ?? join(temporary, packed.filename),
     ],
     { cwd: consumer, stdio: "pipe" },
   );

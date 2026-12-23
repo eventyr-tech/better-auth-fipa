@@ -1,6 +1,6 @@
 {
   "name": "@eventyr-tech/react-native-fipa",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "description": "React Native client for attested first-party authentication with Better Auth FIPA.",
   "type": "module",
   "license": "MIT",
@@ -52,6 +52,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "prepublishOnly": "node -e \"console.error('Use pnpm release:alpha from the repository root to verify the package pair.'); process.exit(1)\"",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",

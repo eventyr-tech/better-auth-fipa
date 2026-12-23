@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -7,8 +8,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { execPath } from "node:process";
+import { dirname, join, resolve } from "node:path";
+import { argv, execPath } from "node:process";
 import { fileURLToPath } from "node:url";
 
 const repository = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -17,18 +18,23 @@ const manifest = JSON.parse(
 );
 const temporaryDirectory = mkdtempSync(join(tmpdir(), "better-auth-fipa-"));
 
-try {
-  const packed = JSON.parse(
+function packServer() {
+  const [packed] = JSON.parse(
     execFileSync(
       "npm",
       ["pack", "--json", "--pack-destination", temporaryDirectory],
       { cwd: repository, encoding: "utf8" },
     ),
   );
-  const filename = packed[0]?.filename;
-  if (typeof filename !== "string") {
+  if (typeof packed?.filename !== "string") {
     throw new TypeError("npm pack did not return a package filename.");
   }
+  return join(temporaryDirectory, packed.filename);
+}
+
+try {
+  const suppliedTarball = argv[2];
+  const tarball = suppliedTarball ? resolve(suppliedTarball) : packServer();
 
   const consumer = join(temporaryDirectory, "consumer");
   mkdirSync(consumer);
@@ -38,13 +44,7 @@ try {
   );
   execFileSync(
     "npm",
-    [
-      "install",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      join(temporaryDirectory, filename),
-    ],
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball],
     { cwd: consumer, stdio: "pipe" },
   );
   execFileSync(
@@ -106,20 +106,22 @@ try {
     { cwd: consumer, stdio: "pipe" },
   );
 
+  const installed = join(consumer, "node_modules", manifest.name);
   const installedPackage = JSON.parse(
-    readFileSync(
-      join(
-        consumer,
-        "node_modules",
-        "@eventyr-tech",
-        "better-auth-fipa",
-        "package.json",
-      ),
-      "utf8",
-    ),
+    readFileSync(join(installed, "package.json"), "utf8"),
   );
-  if (installedPackage.name !== "@eventyr-tech/better-auth-fipa") {
+  if (
+    installedPackage.name !== manifest.name ||
+    installedPackage.version !== manifest.version
+  ) {
     throw new TypeError("Installed package metadata is invalid.");
+  }
+  for (const entry of Object.values(manifest.exports)) {
+    for (const target of Object.values(entry)) {
+      if (!existsSync(join(installed, target))) {
+        throw new Error(`Server package is missing ${target}`);
+      }
+    }
   }
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });

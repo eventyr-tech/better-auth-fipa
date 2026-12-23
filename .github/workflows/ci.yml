@@ -35,6 +35,8 @@ jobs:
       - run: pnpm audit
         if: matrix.node == 22
       - run: pnpm check
+      - run: pnpm release:alpha
+        if: matrix.node == 22
 
   postgres:
     name: PostgreSQL contract (${{ matrix.adapter }})

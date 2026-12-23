@@ -1,6 +1,6 @@
 {
   "name": "@eventyr-tech/better-auth-fipa",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Attested first-party authentication for native iOS and Android apps, powered by Better Auth.",
   "type": "module",
   "sideEffects": [
@@ -59,6 +59,7 @@
     "tag": "alpha"
   },
   "scripts": {
+    "prepublishOnly": "node -e \"console.error('Use pnpm release:alpha from the repository root to verify the package pair.'); process.exit(1)\"",
     "build": "tsc -p tsconfig.build.json && node ../../scripts/sync-server-docs.mjs",
     "check": "pnpm format:check && pnpm build && pnpm lint && pnpm typecheck && pnpm test:coverage && pnpm package:check",
     "format": "prettier --write .",
